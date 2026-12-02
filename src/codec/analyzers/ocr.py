@@ -40,6 +40,7 @@ def ocr_text_elements(
     min_confidence: float = 0.6,
     engine=None,
     end_time: float | None = None,
+    min_alnum: int = 2,
 ) -> list[Element]:
     engine = engine or create_ocr_engine()
     open_lines: dict[str, tuple[float, str]] = {}
@@ -49,6 +50,8 @@ def ocr_text_elements(
         last_time = seconds
         current: dict[str, str] = {}
         for text in read_lines(engine, frame, min_confidence):
+            if sum(ch.isalnum() for ch in text) < min_alnum:
+                continue
             current.setdefault(normalize_line(text), text)
         for key in list(open_lines):
             if key not in current:

@@ -65,7 +65,10 @@ def register_encode_dir(subparsers) -> None:
     parser.add_argument("vcf_dir")
     parser.add_argument("--no-ocr", action="store_true")
     parser.add_argument("--no-speech", action="store_true")
-    parser.add_argument("--workers", type=int, default=1, help="videos to encode in parallel")
+    parser.add_argument("--workers", type=int, default=1, help=(
+        "worker processes for the CPU analyzers (OCR, shots, dedup, patches); speech "
+        "runs once in the parent on the GPU; each worker uses about "
+        "cpu_count/workers OCR threads"))
     parser.set_defaults(handler=_run_encode_dir)
 
 

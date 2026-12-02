@@ -305,3 +305,106 @@ def test_cli_encode_dir_passes_workers(tmp_path, monkeypatch):
                         lambda *args, **kwargs: seen.update(kwargs) or [])
     assert main(["encode-dir", str(tmp_path), str(tmp_path / "out"), "--workers", "3"]) == 0
     assert seen["workers"] == 3
+
+
+def _speech_settings():
+    return EncodeSettings(analysis_fps=2.0, analysis_max_side=320, keyframe_max_side=320,
+                          enable_ocr=False, enable_speech=True)
+
+
+def _folder_with_tones(clips, tmp_path):
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    shutil.copyfile(clips.tone, videos / "vidA.mp4")
+    shutil.copyfile(clips.tone, videos / "vidB.mp4")
+    return videos
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_speech_runs_in_the_parent_and_reaches_every_manifest(clips, tmp_path, monkeypatch, workers):
+    from codec.elements import Element
+
+    loads = []
+
+    def fake_loader(model_size, *, device=None):
+        loads.append((model_size, device))
+        return FakeSpeechModel()
+
+    def fake_transcribe(wav_path, model=None, model_size=""):
+        return [Element(id="sp0000", kind=ElementKind.SPEECH, t_start=0.0, t_end=1.0, score=2.0,
+                        text="hello from the parent")]
+
+    monkeypatch.setattr(encode_module, "load_whisper_with_fallback", fake_loader)
+    monkeypatch.setattr(encode_module, "transcribe", fake_transcribe)
+    videos = _folder_with_tones(clips, tmp_path)
+    vcf_dir = tmp_path / "vcf"
+    rows = encode_directory(videos, vcf_dir, _speech_settings(), workers=workers)
+    assert len(loads) == 1
+    assert all(row["failures"] == {} for row in rows)
+    for name in ("vidA", "vidB"):
+        manifest = read_vcf(vcf_dir / f"{name}.vcf")[0]
+        speech = [e for e in manifest.elements if e.kind is ElementKind.SPEECH]
+        assert [e.text for e in speech] == ["hello from the parent"]
+        assert manifest.settings["speech_runtime"] == FakeSpeechModel.codec_runtime
+
+
+def test_parent_speech_failure_is_recorded_per_video_and_others_continue(clips, tmp_path, monkeypatch):
+    calls = []
+
+    def flaky_transcribe(wav_path, model=None, model_size=""):
+        calls.append(wav_path)
+        if len(calls) == 1:
+            raise OSError("no audio device")
+        return []
+
+    monkeypatch.setattr(encode_module, "load_whisper_with_fallback",
+                        lambda *args, **kwargs: FakeSpeechModel())
+    monkeypatch.setattr(encode_module, "transcribe", flaky_transcribe)
+    videos = _folder_with_tones(clips, tmp_path)
+    rows = encode_directory(videos, tmp_path / "vcf", _speech_settings(), workers=2)
+    by_video = {row["video"]: row for row in rows}
+    assert by_video["vidA"]["failures"] == {"speech": "OSError: no audio device"}
+    assert by_video["vidB"]["failures"] == {}
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_a_video_that_raises_yields_an_error_row_and_the_rest_encode(clips, tmp_path, caplog, workers):
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    shutil.copyfile(clips.cut, videos / "good1.mp4")
+    (videos / "broken.mp4").write_bytes(b"")
+    shutil.copyfile(clips.moving_box, videos / "good2.mp4")
+    vcf_dir = tmp_path / "vcf"
+    with caplog.at_level(logging.ERROR, logger="codec.encode"):
+        rows = encode_directory(videos, vcf_dir, FAST, workers=workers)
+    by_video = {row["video"]: row for row in rows}
+    assert set(by_video) == {"good1", "broken", "good2"}
+    assert "error" in by_video["broken"] and by_video["broken"]["error"]
+    assert "error" not in by_video["good1"] and "error" not in by_video["good2"]
+    assert (vcf_dir / "good1.vcf").exists() and (vcf_dir / "good2.vcf").exists()
+    assert not (vcf_dir / "broken.vcf").exists()
+    lines = (vcf_dir / "encode_stats.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    assert any(r.exc_info is not None for r in caplog.records if "broken" in r.getMessage())
+
+
+def test_workers_must_be_positive(clips, tmp_path):
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    shutil.copyfile(clips.cut, videos / "vidA.mp4")
+    with pytest.raises(ValueError, match="workers"):
+        encode_directory(videos, tmp_path / "vcf", FAST, workers=0)
+
+
+def test_encode_uses_given_speech_elements_instead_of_transcribing(clips, tmp_path, monkeypatch):
+    from codec.elements import Element
+
+    monkeypatch.setattr(encode_module, "transcribe", _raiser(AssertionError("must not transcribe")))
+    monkeypatch.setattr(encode_module, "load_whisper_with_fallback",
+                        _raiser(AssertionError("must not load")))
+    given = [Element(id="sp0000", kind=ElementKind.SPEECH, t_start=0.0, t_end=1.0, score=1.0, text="hi")]
+    manifest = encode(clips.tone, tmp_path / "tone.vcf", _speech_settings(),
+                      speech_elements=given, speech_runtime={"device": "cuda"})
+    assert manifest.failures == {}
+    assert [e.text for e in manifest.elements if e.kind is ElementKind.SPEECH] == ["hi"]
+    assert manifest.settings["speech_runtime"] == {"device": "cuda"}

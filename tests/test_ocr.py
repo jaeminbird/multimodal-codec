@@ -86,3 +86,15 @@ def test_real_ocr_reads_the_text_clip(clips):
     matches = [e for e in elements if "HELLO42" in e.text.replace(" ", "").upper()]
     assert matches, [element.text for element in elements]
     assert 4.5 <= matches[0].t_start <= 6.0
+
+
+def test_junk_lines_without_enough_alphanumerics_are_dropped():
+    engine = ScriptedEngine([["★", "0", "B", "1.4 BILLION"]])
+    elements = ocr_text_elements(blank_frames(1), engine=engine, end_time=1.0)
+    assert [element.text for element in elements] == ["1.4 BILLION"]
+
+
+def test_min_alnum_is_configurable():
+    engine = ScriptedEngine([["B", "0", "★"]])
+    elements = ocr_text_elements(blank_frames(1), engine=engine, end_time=1.0, min_alnum=1)
+    assert sorted(element.text for element in elements) == ["0", "B"]

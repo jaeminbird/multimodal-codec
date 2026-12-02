@@ -9,7 +9,8 @@ import os
 import tempfile
 import time
 from collections.abc import Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -41,6 +42,7 @@ class EncodeSettings:
     patch_min_area_fraction: float = 0.001
     enable_ocr: bool = True
     ocr_min_confidence: float = 0.6
+    ocr_min_alnum: int = 2
     ocr_det_max_side: int = 960
     ocr_min_interval_s: float = 1.0
     enable_speech: bool = True
@@ -93,6 +95,12 @@ def _thin_for_ocr(frames: Sequence, min_interval_s: float) -> list:
     return thinned
 
 
+def _transcribe_video(video_path: Path, speech_model, settings: EncodeSettings) -> list[Element]:
+    with tempfile.TemporaryDirectory() as work_dir:
+        wav_path = extract_audio_wav(video_path, Path(work_dir) / "audio.wav")
+        return transcribe(wav_path, model=speech_model, model_size=settings.whisper_model)
+
+
 def encode(
     video_path: str | Path,
     out_path: str | Path,
@@ -101,7 +109,16 @@ def encode(
     force: bool = False,
     speech_model=None,
     ocr_engine=None,
+    speech_elements: list[Element] | None = None,
+    speech_runtime: dict | None = None,
+    speech_failure: str | None = None,
 ) -> Manifest:
+    """Encode one video.
+
+    Speech normally runs here. Callers that transcribe elsewhere (encode_directory with workers > 1
+    does it once in the parent) pass `speech_elements` and `speech_runtime`, or `speech_failure`
+    (a "Type: message" string) when that transcription failed.
+    """
     video_path, out_path = Path(video_path), Path(out_path)
     if not force:
         cached = _cached_manifest(video_path, out_path, settings)
@@ -111,7 +128,8 @@ def encode(
     info = probe(video_path)
     analysis_width, analysis_height = fit_within(info.width, info.height, settings.analysis_max_side)
     failures: dict[str, str] = {}
-    speech_runtime = None
+    if speech_failure is not None:
+        failures["speech"] = speech_failure
     elements: list[Element] = []
     images = {}
 
@@ -152,26 +170,27 @@ def encode(
         else:
             try:
                 if ocr_engine is None:
-                    ocr_engine = create_ocr_engine(settings.ocr_det_max_side)
+                    ocr_engine = create_ocr_engine(settings.ocr_det_max_side, os.cpu_count())
                 elements += ocr_text_elements(
                     _thin_for_ocr(kept, settings.ocr_min_interval_s),
                     settings.ocr_min_confidence,
                     engine=ocr_engine,
                     end_time=info.duration_s,
+                    min_alnum=settings.ocr_min_alnum,
                 )
             except Exception as error:
                 _record_failure(failures, "ocr", error, video_path)
 
-    if settings.enable_speech and info.has_audio:
+    if speech_elements is not None:
+        elements += speech_elements
+    elif settings.enable_speech and info.has_audio and speech_failure is None:
         try:
             if speech_model is None:
                 speech_model = load_whisper_with_fallback(
                     settings.whisper_model, device=settings.whisper_device
                 )
             speech_runtime = getattr(speech_model, "codec_runtime", None)
-            with tempfile.TemporaryDirectory() as work_dir:
-                wav_path = extract_audio_wav(video_path, Path(work_dir) / "audio.wav")
-                elements += transcribe(wav_path, model=speech_model, model_size=settings.whisper_model)
+            elements += _transcribe_video(video_path, speech_model, settings)
         except Exception as error:
             _record_failure(failures, "speech", error, video_path)
 
@@ -206,17 +225,13 @@ _WORKER: dict = {}
 
 
 def _init_worker(settings: EncodeSettings, workers: int) -> None:
-    """Load this process's speech model and OCR engine once."""
+    """Load this process's OCR engine once. Workers never load Whisper."""
     _WORKER["settings"] = settings
-    _WORKER["speech_model"] = _load_speech(settings)
     _WORKER["ocr_engine"] = _load_ocr(settings, max(1, (os.cpu_count() or 1) // workers))
 
 
-def _encode_in_worker(video: str, out_path: str) -> dict:
-    manifest = encode(
-        video, out_path, _WORKER["settings"],
-        speech_model=_WORKER["speech_model"], ocr_engine=_WORKER["ocr_engine"],
-    )
+def _encode_in_worker(video: str, out_path: str, speech: dict) -> dict:
+    manifest = encode(video, out_path, _WORKER["settings"], ocr_engine=_WORKER["ocr_engine"], **speech)
     return _stats_row(Path(video), manifest)
 
 
@@ -241,9 +256,36 @@ def _stats_row(video: Path, manifest: Manifest) -> dict:
     }
 
 
+def _error_row(video: Path, error: BaseException) -> dict:
+    logger.error("%s: encode failed: %s", video.name, _describe(error), exc_info=error)
+    return {"video": video.stem, "error": _describe(error)}
+
+
 def _append_stats(stats_path: Path, row: dict) -> None:
     with stats_path.open("a", encoding="utf-8") as stats_file:
         stats_file.write(json.dumps(row) + "\n")
+
+
+def _parent_speech(pending: list[Path], settings: EncodeSettings) -> dict[Path, dict]:
+    """Transcribe every pending video once, sequentially, in this process. Returns encode kwargs."""
+    model = load_whisper_with_fallback(settings.whisper_model, device=settings.whisper_device)
+    runtime = getattr(model, "codec_runtime", None)
+    results: dict[Path, dict] = {}
+    for video in pending:
+        try:
+            if not probe(video).has_audio:
+                results[video] = {"speech_elements": []}
+                continue
+            results[video] = {
+                "speech_elements": _transcribe_video(video, model, settings),
+                "speech_runtime": runtime,
+            }
+        except Exception as error:
+            failures: dict[str, str] = {}
+            _record_failure(failures, "speech", error, video)
+            results[video] = {"speech_elements": [], "speech_runtime": runtime,
+                              "speech_failure": failures["speech"]}
+    return results
 
 
 def encode_directory(
@@ -252,6 +294,16 @@ def encode_directory(
     settings: EncodeSettings = DEFAULT_ENCODE_SETTINGS,
     workers: int = 1,
 ) -> list[dict]:
+    """Encode every .mp4 in videos_dir that is not already cached; return one stats row per video.
+
+    `workers` parallelizes the CPU analyzers (OCR, shots, dedup, patches). Speech runs once in the
+    parent process on the GPU, sequentially, before the workers start; workers never load Whisper.
+    Each worker uses about cpu_count / workers OCR threads. Rows are appended to encode_stats.jsonl
+    as each video finishes. A video whose encode raises gets a row with an "error" field and the
+    others continue.
+    """
+    if workers < 1:
+        raise ValueError(f"workers must be at least 1, got {workers}")
     videos_dir, vcf_dir = Path(videos_dir), Path(vcf_dir)
     vcf_dir.mkdir(parents=True, exist_ok=True)
     pending = [
@@ -261,32 +313,52 @@ def encode_directory(
     if not pending:
         return []
     stats_path = vcf_dir / "encode_stats.jsonl"
-    rows = []
+    rows: list[dict] = []
+
+    def finish(row: dict) -> None:
+        _append_stats(stats_path, row)
+        rows.append(row)
+        if "error" in row:
+            logger.info("failed %d/%d %s", len(rows), len(pending), row["video"])
+        else:
+            logger.info("encoded %d/%d %s in %.1f s", len(rows), len(pending), row["video"],
+                        row["encode_seconds"])
+
     if workers > 1:
-        with ProcessPoolExecutor(
-            max_workers=workers, initializer=_init_worker, initargs=(settings, workers)
-        ) as pool:
-            futures = [
-                pool.submit(_encode_in_worker, str(video), str(vcf_dir / f"{video.stem}.vcf"))
-                for video in pending
-            ]
-            for index, future in enumerate(futures, start=1):
-                row = future.result()
-                _append_stats(stats_path, row)
-                rows.append(row)
-                logger.info("encoded %d/%d %s in %.1f s", index, len(pending), row["video"],
-                            row["encode_seconds"])
+        speech = {video: {} for video in pending}
+        if settings.enable_speech:
+            speech = _parent_speech(pending, settings)
+        pool_size = min(workers, len(pending))
+        try:
+            with ProcessPoolExecutor(
+                max_workers=pool_size, initializer=_init_worker, initargs=(settings, pool_size)
+            ) as pool:
+                futures = {
+                    pool.submit(_encode_in_worker, str(video), str(vcf_dir / f"{video.stem}.vcf"),
+                                speech[video]): video
+                    for video in pending
+                }
+                for future in as_completed(futures):
+                    try:
+                        finish(future.result())
+                    except BrokenProcessPool:
+                        raise
+                    except Exception as error:
+                        finish(_error_row(futures[future], error))
+        except BrokenProcessPool as error:
+            raise RuntimeError(
+                "a worker process died (often out of memory); try a lower --workers"
+            ) from error
         return rows
     speech_model = _load_speech(settings)
     ocr_engine = _load_ocr(settings)
-    for index, video in enumerate(pending, start=1):
-        manifest = encode(
-            video, vcf_dir / f"{video.stem}.vcf", settings,
-            speech_model=speech_model, ocr_engine=ocr_engine,
-        )
-        row = _stats_row(video, manifest)
-        _append_stats(stats_path, row)
-        rows.append(row)
-        logger.info("encoded %d/%d %s in %.1f s", index, len(pending), video.stem,
-                    row["encode_seconds"])
+    for video in pending:
+        try:
+            manifest = encode(
+                video, vcf_dir / f"{video.stem}.vcf", settings,
+                speech_model=speech_model, ocr_engine=ocr_engine,
+            )
+            finish(_stats_row(video, manifest))
+        except Exception as error:
+            finish(_error_row(video, error))
     return rows
