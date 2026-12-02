@@ -1,0 +1,60 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from codec.analyzers.ocr import normalize_line, ocr_text_elements
+from codec.elements import ElementKind
+from codec.video import iter_frames
+
+
+class ScriptedEngine:
+    """Returns a fixed list of lines per call, in the RapidOCR 3.x result shape."""
+
+    def __init__(self, script: list[list[str]]):
+        self.script = list(script)
+
+    def __call__(self, image):
+        lines = self.script.pop(0)
+        if not lines:
+            return SimpleNamespace(txts=None, scores=None)
+        return SimpleNamespace(txts=tuple(lines), scores=tuple(0.9 for _ in lines))
+
+
+def blank_frames(count: int):
+    return [(float(index), np.zeros((10, 10, 3), dtype=np.uint8)) for index in range(count)]
+
+
+def test_normalize_line():
+    assert normalize_line("  Hello   World ") == "hello world"
+
+
+def test_lines_are_merged_across_consecutive_samples():
+    engine = ScriptedEngine([[], ["EXIT 14"], ["exit  14", "SALE"], ["SALE"], [], ["EXIT 14"]])
+    elements = ocr_text_elements(blank_frames(6), engine=engine, end_time=6.0)
+    summary = [(element.text, element.t_start, element.t_end) for element in elements]
+    assert summary == [
+        ("EXIT 14", 1.0, 3.0),
+        ("SALE", 2.0, 4.0),
+        ("EXIT 14", 5.0, 6.0),
+    ]
+    assert [element.id for element in elements] == ["tx0000", "tx0001", "tx0002"]
+    assert all(element.kind is ElementKind.TEXT for element in elements)
+    assert elements[0].score == 7.0
+
+
+def test_low_confidence_lines_are_dropped():
+    class LowConfidenceEngine:
+        def __call__(self, image):
+            return SimpleNamespace(txts=("blurry",), scores=(0.2,))
+
+    assert ocr_text_elements(blank_frames(2), engine=LowConfidenceEngine()) == []
+
+
+@pytest.mark.slow
+def test_real_ocr_reads_the_text_clip(clips):
+    pytest.importorskip("rapidocr")
+    elements = ocr_text_elements(iter_frames(clips.text, fps=2.0), end_time=8.0)
+    matches = [e for e in elements if "HELLO42" in e.text.replace(" ", "").upper()]
+    assert matches, [element.text for element in elements]
+    assert 4.5 <= matches[0].t_start <= 6.0
