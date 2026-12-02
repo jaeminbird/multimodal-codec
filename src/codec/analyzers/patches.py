@@ -84,7 +84,10 @@ def patches(
     images: dict[str, np.ndarray] = {}
     for (previous_time, previous), (current_time, current) in zip(kept_frames, kept_frames[1:]):
         if previous.shape != current.shape:
-            continue
+            raise ValueError(
+                f"frames at {previous_time:.2f}s and {current_time:.2f}s "
+                f"differ in shape: {previous.shape} vs {current.shape}"
+            )
         frame_area = current.shape[0] * current.shape[1]
         for x, y, width, height in change_regions(
             previous, current, diff_threshold, min_area_fraction

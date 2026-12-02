@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from codec.analyzers.dedup import dedup
 from codec.analyzers.patches import change_regions, merge_boxes, patches
@@ -43,3 +44,10 @@ def test_moving_box_patches_are_in_the_top_right_and_seen_between_two_and_five_s
         assert 2.0 <= element.t_end <= 5.0
         assert images[element.id].shape == (height, width, 3)
         assert 0.0 < element.score <= 1.0
+
+
+def test_patches_fails_on_frame_shape_mismatch():
+    a = np.zeros((64, 64, 3), dtype=np.uint8)
+    b = np.zeros((32, 64, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match="differ in shape"):
+        patches([(0.0, a), (1.0, b)])
