@@ -16,7 +16,7 @@ build/
 *.jpeg
 *.webp
 *.preview.html
-previews/
-data/
-runs/
-results/
+/previews/
+/data/
+/runs/
+/results/
