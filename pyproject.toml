@@ -29,8 +29,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# CUDA 12 cuBLAS for CTranslate2 on Windows; only needed if faster-whisper cannot find cublas64_12.dll.
-cuda-asr = ["nvidia-cublas-cu12>=12.4"]
+# CUDA 12 cuBLAS for CTranslate2 on Windows; capped below 12.9 because newer releases ship no win_amd64 wheel.
+cuda-asr = ["nvidia-cublas-cu12>=12.4,<12.9"]
 
 [project.scripts]
 codec = "codec.cli:main"
