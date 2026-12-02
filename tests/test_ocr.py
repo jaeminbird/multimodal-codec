@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from codec.analyzers import ocr as ocr_module
 from codec.analyzers.ocr import normalize_line, ocr_text_elements
 from codec.elements import ElementKind
 from codec.video import iter_frames
@@ -49,6 +50,33 @@ def test_low_confidence_lines_are_dropped():
             return SimpleNamespace(txts=("blurry",), scores=(0.2,))
 
     assert ocr_text_elements(blank_frames(2), engine=LowConfidenceEngine()) == []
+
+
+def _capture_rapidocr_params(monkeypatch, **kwargs):
+    import rapidocr
+
+    seen = {}
+
+    class FakeRapidOCR:
+        def __init__(self, params=None):
+            seen["params"] = params
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", FakeRapidOCR)
+    ocr_module.create_ocr_engine(**kwargs)
+    return seen["params"]
+
+
+def test_engine_bounds_detection_size_by_default(monkeypatch):
+    params = _capture_rapidocr_params(monkeypatch)
+    assert params["Det.limit_type"] == "max"
+    assert params["Det.limit_side_len"] == 960
+    assert "EngineConfig.onnxruntime.intra_op_num_threads" not in params
+
+
+def test_engine_accepts_custom_detection_size_and_threads(monkeypatch):
+    params = _capture_rapidocr_params(monkeypatch, det_max_side=640, threads=3)
+    assert params["Det.limit_side_len"] == 640
+    assert params["EngineConfig.onnxruntime.intra_op_num_threads"] == 3
 
 
 @pytest.mark.slow

@@ -13,10 +13,14 @@ def normalize_line(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-def create_ocr_engine():
+def create_ocr_engine(det_max_side: int = 960, threads: int | None = None):
+    """RapidOCR with detection bounded to det_max_side (the default config upscales to 736 minimum)."""
     from rapidocr import RapidOCR
 
-    return RapidOCR()
+    params: dict[str, object] = {"Det.limit_type": "max", "Det.limit_side_len": det_max_side}
+    if threads is not None:
+        params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
+    return RapidOCR(params=params)
 
 
 def read_lines(engine, frame: np.ndarray, min_confidence: float) -> list[str]:

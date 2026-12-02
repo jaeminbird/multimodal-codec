@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import tempfile
 import time
+from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -38,6 +41,8 @@ class EncodeSettings:
     patch_min_area_fraction: float = 0.001
     enable_ocr: bool = True
     ocr_min_confidence: float = 0.6
+    ocr_det_max_side: int = 960
+    ocr_min_interval_s: float = 1.0
     enable_speech: bool = True
     whisper_model: str = "large-v3-turbo"
     whisper_device: str | None = None
@@ -77,6 +82,15 @@ def _cached_manifest(video_path: Path, out_path: Path, settings: EncodeSettings)
     if cached.source.get("size_bytes") != video_path.stat().st_size:
         return None
     return cached
+
+
+def _thin_for_ocr(frames: Sequence, min_interval_s: float) -> list:
+    """Keep the first frame, then only frames at least min_interval_s after the last kept one."""
+    thinned: list = []
+    for frame in frames:
+        if not thinned or frame[0] - thinned[-1][0] >= min_interval_s:
+            thinned.append(frame)
+    return thinned
 
 
 def encode(
@@ -137,8 +151,13 @@ def encode(
             failures["ocr"] = "skipped: dedup failed"
         else:
             try:
+                if ocr_engine is None:
+                    ocr_engine = create_ocr_engine(settings.ocr_det_max_side)
                 elements += ocr_text_elements(
-                    kept, settings.ocr_min_confidence, engine=ocr_engine, end_time=info.duration_s
+                    _thin_for_ocr(kept, settings.ocr_min_interval_s),
+                    settings.ocr_min_confidence,
+                    engine=ocr_engine,
+                    end_time=info.duration_s,
                 )
             except Exception as error:
                 _record_failure(failures, "ocr", error, video_path)
@@ -183,8 +202,55 @@ def encode(
     return manifest
 
 
+_WORKER: dict = {}
+
+
+def _init_worker(settings: EncodeSettings, workers: int) -> None:
+    """Load this process's speech model and OCR engine once."""
+    _WORKER["settings"] = settings
+    _WORKER["speech_model"] = _load_speech(settings)
+    _WORKER["ocr_engine"] = _load_ocr(settings, max(1, (os.cpu_count() or 1) // workers))
+
+
+def _encode_in_worker(video: str, out_path: str) -> dict:
+    manifest = encode(
+        video, out_path, _WORKER["settings"],
+        speech_model=_WORKER["speech_model"], ocr_engine=_WORKER["ocr_engine"],
+    )
+    return _stats_row(Path(video), manifest)
+
+
+def _load_speech(settings: EncodeSettings):
+    if not settings.enable_speech:
+        return None
+    return load_whisper_with_fallback(settings.whisper_model, device=settings.whisper_device)
+
+
+def _load_ocr(settings: EncodeSettings, threads: int | None = None):
+    if not settings.enable_ocr:
+        return None
+    return create_ocr_engine(settings.ocr_det_max_side, threads)
+
+
+def _stats_row(video: Path, manifest: Manifest) -> dict:
+    return {
+        "video": video.stem,
+        "duration_s": manifest.duration_s,
+        "encode_seconds": manifest.stats["encode_seconds"],
+        "failures": dict(manifest.failures),
+    }
+
+
+def _append_stats(stats_path: Path, row: dict) -> None:
+    with stats_path.open("a", encoding="utf-8") as stats_file:
+        stats_file.write(json.dumps(row) + "\n")
+
+
 def encode_directory(
-    videos_dir: str | Path, vcf_dir: str | Path, settings: EncodeSettings = DEFAULT_ENCODE_SETTINGS
+    videos_dir: str | Path,
+    vcf_dir: str | Path,
+    settings: EncodeSettings = DEFAULT_ENCODE_SETTINGS,
+    workers: int = 1,
 ) -> list[dict]:
     videos_dir, vcf_dir = Path(videos_dir), Path(vcf_dir)
     vcf_dir.mkdir(parents=True, exist_ok=True)
@@ -194,26 +260,32 @@ def encode_directory(
     ]
     if not pending:
         return []
-    speech_model = (
-        load_whisper_with_fallback(settings.whisper_model, device=settings.whisper_device)
-        if settings.enable_speech else None
-    )
-    ocr_engine = create_ocr_engine() if settings.enable_ocr else None
-    rows = []
     stats_path = vcf_dir / "encode_stats.jsonl"
+    rows = []
+    if workers > 1:
+        with ProcessPoolExecutor(
+            max_workers=workers, initializer=_init_worker, initargs=(settings, workers)
+        ) as pool:
+            futures = [
+                pool.submit(_encode_in_worker, str(video), str(vcf_dir / f"{video.stem}.vcf"))
+                for video in pending
+            ]
+            for index, future in enumerate(futures, start=1):
+                row = future.result()
+                _append_stats(stats_path, row)
+                rows.append(row)
+                logger.info("encoded %d/%d %s in %.1f s", index, len(pending), row["video"],
+                            row["encode_seconds"])
+        return rows
+    speech_model = _load_speech(settings)
+    ocr_engine = _load_ocr(settings)
     for index, video in enumerate(pending, start=1):
         manifest = encode(
             video, vcf_dir / f"{video.stem}.vcf", settings,
             speech_model=speech_model, ocr_engine=ocr_engine,
         )
-        row = {
-            "video": video.stem,
-            "duration_s": manifest.duration_s,
-            "encode_seconds": manifest.stats["encode_seconds"],
-            "failures": dict(manifest.failures),
-        }
-        with stats_path.open("a", encoding="utf-8") as stats_file:
-            stats_file.write(json.dumps(row) + "\n")
+        row = _stats_row(video, manifest)
+        _append_stats(stats_path, row)
         rows.append(row)
         logger.info("encoded %d/%d %s in %.1f s", index, len(pending), video.stem,
                     row["encode_seconds"])

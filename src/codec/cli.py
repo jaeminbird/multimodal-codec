@@ -53,7 +53,8 @@ def register_encode(subparsers) -> None:
 def _run_encode_dir(arguments: argparse.Namespace) -> int:
     from codec.encode import encode_directory
 
-    rows = encode_directory(arguments.videos_dir, arguments.vcf_dir, _encode_settings(arguments))
+    rows = encode_directory(arguments.videos_dir, arguments.vcf_dir, _encode_settings(arguments),
+                           workers=arguments.workers)
     print(f"encoded {len(rows)} new videos into {arguments.vcf_dir}")
     return 0
 
@@ -64,6 +65,7 @@ def register_encode_dir(subparsers) -> None:
     parser.add_argument("vcf_dir")
     parser.add_argument("--no-ocr", action="store_true")
     parser.add_argument("--no-speech", action="store_true")
+    parser.add_argument("--workers", type=int, default=1, help="videos to encode in parallel")
     parser.set_defaults(handler=_run_encode_dir)
 
 

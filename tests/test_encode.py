@@ -3,6 +3,7 @@ import json
 import logging
 import shutil
 
+import numpy as np
 import pytest
 
 from codec import encode as encode_module
@@ -247,3 +248,60 @@ def test_whisper_device_is_passed_to_the_loader_and_changes_the_hash(clips, tmp_
     assert manifest.settings["whisper_device"] == "cpu"
     assert manifest.settings["speech_runtime"]["device"] == "cpu"
     assert settings.settings_hash() != dataclasses.replace(settings, whisper_device=None).settings_hash()
+
+
+def _ocr_settings():
+    return dataclasses.replace(FAST, enable_ocr=True, ocr_min_interval_s=1.0)
+
+
+def test_ocr_only_sees_frames_spaced_by_the_minimum_interval(clips, tmp_path, monkeypatch):
+    times = [0.0, 0.3, 0.6, 1.1, 1.5, 2.4]
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    monkeypatch.setattr(encode_module, "dedup", lambda *args, **kwargs: [(t, frame) for t in times])
+    seen = {}
+
+    def fake_ocr(frames, *args, **kwargs):
+        seen["times"] = [seconds for seconds, _ in frames]
+        seen["end_time"] = kwargs.get("end_time")
+        return []
+
+    monkeypatch.setattr(encode_module, "ocr_text_elements", fake_ocr)
+    manifest = encode(clips.cut, tmp_path / "cut.vcf", _ocr_settings(), ocr_engine=object())
+    assert seen["times"] == [0.0, 1.1, 2.4]
+    assert seen["end_time"] == manifest.source["duration_s"]
+    assert manifest.stats["kept_frames"] == len(times)
+
+
+def test_thin_for_ocr_keeps_everything_when_interval_is_zero():
+    frames = [(0.0, None), (0.1, None), (0.2, None)]
+    assert encode_module._thin_for_ocr(frames, 0.0) == frames
+    assert encode_module._thin_for_ocr([], 1.0) == []
+
+
+def test_parallel_encode_directory_matches_sequential(clips, tmp_path):
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    shutil.copyfile(clips.cut, videos / "vidA.mp4")
+    shutil.copyfile(clips.moving_box, videos / "vidB.mp4")
+
+    def run(workers):
+        vcf_dir = tmp_path / f"vcf{workers}"
+        rows = encode_directory(videos, vcf_dir, FAST, workers=workers)
+        manifests = {
+            name: [(e.id, e.kind) for e in read_vcf(vcf_dir / f"{name}.vcf")[0].elements]
+            for name in ("vidA", "vidB")
+        }
+        lines = (vcf_dir / "encode_stats.jsonl").read_text(encoding="utf-8").splitlines()
+        stat_keys = sorted((json.loads(line)["video"], json.dumps(json.loads(line)["failures"]))
+                           for line in lines)
+        return sorted(row["video"] for row in rows), manifests, stat_keys
+
+    assert run(2) == run(1)
+
+
+def test_cli_encode_dir_passes_workers(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(encode_module, "encode_directory",
+                        lambda *args, **kwargs: seen.update(kwargs) or [])
+    assert main(["encode-dir", str(tmp_path), str(tmp_path / "out"), "--workers", "3"]) == 0
+    assert seen["workers"] == 3
