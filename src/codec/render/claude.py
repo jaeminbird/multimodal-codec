@@ -48,6 +48,8 @@ class RenderedRequest:
 
 
 def _upload_max_side(image_max_side: int) -> int:
+    if image_max_side <= 0:
+        raise ValueError(f"image_max_side must be positive, got {image_max_side}")
     return min(image_max_side, CLAUDE_MAX_LONG_EDGE)
 
 
@@ -68,11 +70,13 @@ def plan_claude(
     image_max_side: int = 768,
     rules: RankRules | None = None,
 ) -> list[Element]:
+    _upload_max_side(image_max_side)
     frame_size = analysis_frame_size(manifest)
     return select_within_budget(
         ordered_elements(manifest, rules),
         budget_tokens,
         lambda element: claude_element_cost(element, image_max_side, frame_size),
+        max_images=CLAUDE_MAX_IMAGES_PER_REQUEST,
     )
 
 
@@ -145,9 +149,15 @@ def render_claude(
     upload_max_side = _upload_max_side(image_max_side)
     items = []
     for element in plan_claude(manifest, budget_tokens, image_max_side=image_max_side, rules=rules):
-        image = (
-            resize_to_max_side(load_image(element.id), upload_max_side) if element.is_image else None
-        )
+        image = None
+        if element.is_image:
+            loaded = load_image(element.id)
+            if loaded.size != (element.width, element.height):
+                raise ValueError(
+                    f"element {element.id}: image is {loaded.size}, "
+                    f"declared {(element.width, element.height)}"
+                )
+            image = resize_to_max_side(loaded, upload_max_side)
         items.append(
             RenderItem(element.display_time, element_label(element, frame_size), image, element.id)
         )

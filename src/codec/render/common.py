@@ -72,15 +72,22 @@ def ordered_elements(manifest: Manifest, rules: RankRules | None = None) -> list
 
 
 def select_within_budget(
-    elements: Sequence[Element], budget_tokens: int, cost_of: Callable[[Element], int]
+    elements: Sequence[Element],
+    budget_tokens: int,
+    cost_of: Callable[[Element], int],
+    max_images: int | None = None,
 ) -> list[Element]:
     if budget_tokens < 0:
         raise ValueError(f"budget must not be negative, got {budget_tokens}")
     remaining = budget_tokens
     selected = []
+    image_count = 0
     for element in elements:
+        if max_images is not None and element.is_image and image_count >= max_images:
+            continue
         cost = cost_of(element)
         if cost <= remaining:
             selected.append(element)
+            image_count += element.is_image
             remaining -= cost
     return sorted(selected, key=lambda element: (element.display_time, element.id))
