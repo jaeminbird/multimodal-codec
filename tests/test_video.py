@@ -59,8 +59,9 @@ def test_extract_audio_wav_accepts_a_name_starting_with_dash(clips, tmp_path, mo
     dash_video = tmp_path / "-dash.mp4"
     shutil.copyfile(clips.tone, dash_video)
     monkeypatch.chdir(tmp_path)
-    wav_path = extract_audio_wav("-dash.mp4", "out.wav")
-    assert wav_path == (tmp_path / "out.wav").resolve()
+    wav_path = extract_audio_wav("-dash.mp4", "-out.wav")
+    assert wav_path == (tmp_path / "-out.wav").resolve()
+    assert wav_path.exists() and wav_path.stat().st_size > 0
     with wave.open(str(wav_path)) as wav_file:
         assert wav_file.getnchannels() == 1
         assert wav_file.getframerate() == 16000
