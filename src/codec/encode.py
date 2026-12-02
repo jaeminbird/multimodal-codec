@@ -57,11 +57,26 @@ def _describe(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"
 
 
-def _cached_manifest(out_path: Path, settings: EncodeSettings) -> Manifest | None:
+def _record_failure(
+    failures: dict[str, str], analyzer: str, error: Exception, video_path: Path
+) -> None:
+    failures[analyzer] = _describe(error)
+    logger.warning("%s: analyzer %s failed: %s", video_path.name, analyzer, failures[analyzer],
+                   exc_info=True)
+
+
+def _cached_manifest(video_path: Path, out_path: Path, settings: EncodeSettings) -> Manifest | None:
+    """Return the cached manifest only if it is current: same settings, same source, no failures."""
     if not out_path.exists():
         return None
     cached = read_manifest(out_path)
-    return cached if cached.settings.get("hash") == settings.settings_hash() else None
+    if cached.settings.get("hash") != settings.settings_hash():
+        return None
+    if cached.failures:
+        return None
+    if cached.source.get("size_bytes") != video_path.stat().st_size:
+        return None
+    return cached
 
 
 def encode(
@@ -75,7 +90,7 @@ def encode(
 ) -> Manifest:
     video_path, out_path = Path(video_path), Path(out_path)
     if not force:
-        cached = _cached_manifest(out_path, settings)
+        cached = _cached_manifest(video_path, out_path, settings)
         if cached is not None:
             return cached
     started = time.perf_counter()
@@ -92,7 +107,7 @@ def encode(
         elements += keyframe_elements
         images.update(keyframe_images)
     except Exception as error:
-        failures["shots"] = _describe(error)
+        _record_failure(failures, "shots", error, video_path)
 
     kept = []
     try:
@@ -103,7 +118,7 @@ def encode(
             settings.dedup_max_changed_fraction,
         )
     except Exception as error:
-        failures["dedup"] = _describe(error)
+        _record_failure(failures, "dedup", error, video_path)
 
     if "dedup" in failures:
         failures["patches"] = "skipped: dedup failed"
@@ -115,7 +130,7 @@ def encode(
             elements += patch_elements
             images.update(patch_images)
         except Exception as error:
-            failures["patches"] = _describe(error)
+            _record_failure(failures, "patches", error, video_path)
 
     if settings.enable_ocr:
         if "dedup" in failures:
@@ -126,7 +141,7 @@ def encode(
                     kept, settings.ocr_min_confidence, engine=ocr_engine, end_time=info.duration_s
                 )
             except Exception as error:
-                failures["ocr"] = _describe(error)
+                _record_failure(failures, "ocr", error, video_path)
 
     if settings.enable_speech and info.has_audio:
         try:
@@ -139,15 +154,13 @@ def encode(
                 wav_path = extract_audio_wav(video_path, Path(work_dir) / "audio.wav")
                 elements += transcribe(wav_path, model=speech_model, model_size=settings.whisper_model)
         except Exception as error:
-            failures["speech"] = _describe(error)
-
-    for analyzer, message in failures.items():
-        logger.warning("%s: analyzer %s failed: %s", video_path.name, analyzer, message)
+            _record_failure(failures, "speech", error, video_path)
 
     manifest = Manifest(
         version=MANIFEST_VERSION,
         source={
             "file": video_path.name,
+            "size_bytes": video_path.stat().st_size,
             "duration_s": info.duration_s,
             "fps": info.fps,
             "width": info.width,
@@ -177,7 +190,7 @@ def encode_directory(
     vcf_dir.mkdir(parents=True, exist_ok=True)
     pending = [
         video for video in sorted(videos_dir.glob("*.mp4"))
-        if _cached_manifest(vcf_dir / f"{video.stem}.vcf", settings) is None
+        if _cached_manifest(video, vcf_dir / f"{video.stem}.vcf", settings) is None
     ]
     if not pending:
         return []
@@ -197,7 +210,7 @@ def encode_directory(
             "video": video.stem,
             "duration_s": manifest.duration_s,
             "encode_seconds": manifest.stats["encode_seconds"],
-            "failures": sorted(manifest.failures),
+            "failures": dict(manifest.failures),
         }
         with stats_path.open("a", encoding="utf-8") as stats_file:
             stats_file.write(json.dumps(row) + "\n")

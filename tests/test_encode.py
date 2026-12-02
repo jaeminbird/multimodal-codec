@@ -1,4 +1,6 @@
+import dataclasses
 import json
+import logging
 import shutil
 
 import pytest
@@ -44,9 +46,73 @@ def test_cached_encode_is_reused_and_force_rewrites(clips, tmp_path):
     assert out_path.stat().st_mtime_ns != first_mtime
 
 
-def test_settings_hash_changes_with_settings():
-    assert FAST.settings_hash() != EncodeSettings().settings_hash()
+def _alternative(value):
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value * 2 + 1
+    return "alternative" if value is None else f"{value}-alternative"
+
+
+@pytest.mark.parametrize("field", [f.name for f in dataclasses.fields(EncodeSettings)])
+def test_settings_hash_depends_on_every_field(field):
+    base = EncodeSettings()
+    changed = dataclasses.replace(base, **{field: _alternative(getattr(base, field))})
+    assert changed.settings_hash() != base.settings_hash()
+
+
+def test_settings_hash_is_stable_and_short():
+    assert FAST.settings_hash() == dataclasses.replace(FAST).settings_hash()
     assert len(FAST.settings_hash()) == 16
+
+
+def test_changed_settings_rewrite_the_vcf_and_identical_settings_do_not(clips, tmp_path):
+    out_path = tmp_path / "cut.vcf"
+    encode(clips.cut, out_path, FAST)
+    first_mtime = out_path.stat().st_mtime_ns
+    changed = dataclasses.replace(FAST, keyframe_max_side=160)
+    manifest = encode(clips.cut, out_path, changed)
+    second_mtime = out_path.stat().st_mtime_ns
+    assert second_mtime != first_mtime
+    assert manifest.settings["keyframe_max_side"] == 160
+    assert read_vcf(out_path)[0].settings["hash"] == changed.settings_hash()
+    encode(clips.cut, out_path, changed)
+    assert out_path.stat().st_mtime_ns == second_mtime
+
+
+def test_cached_encode_with_failures_is_not_reused(clips, tmp_path, monkeypatch):
+    out_path = tmp_path / "cut.vcf"
+    with monkeypatch.context() as patch:
+        patch.setattr(encode_module, "detect_shots", _raiser(RuntimeError("detector exploded")))
+        broken = encode(clips.cut, out_path, FAST)
+    assert "shots" in broken.failures
+    broken_mtime = out_path.stat().st_mtime_ns
+    healed = encode(clips.cut, out_path, FAST)
+    assert out_path.stat().st_mtime_ns != broken_mtime
+    assert healed.failures == {}
+    assert any(e.kind is ElementKind.KEYFRAME for e in healed.elements)
+
+
+def test_replaced_source_file_makes_the_cache_stale(clips, tmp_path):
+    video = tmp_path / "video.mp4"
+    out_path = tmp_path / "video.vcf"
+    shutil.copyfile(clips.cut, video)
+    first = encode(video, out_path, FAST)
+    assert first.source["size_bytes"] == clips.cut.stat().st_size
+    first_mtime = out_path.stat().st_mtime_ns
+    encode(video, out_path, FAST)
+    assert out_path.stat().st_mtime_ns == first_mtime
+    shutil.copyfile(clips.moving_box, video)
+    second = encode(video, out_path, FAST)
+    assert out_path.stat().st_mtime_ns != first_mtime
+    assert second.source["size_bytes"] == clips.moving_box.stat().st_size
+
+
+def _raiser(error):
+    def raiser(*args, **kwargs):
+        raise error
+
+    return raiser
 
 
 def test_a_failing_analyzer_is_recorded_and_the_encode_succeeds(clips, tmp_path, monkeypatch):
@@ -57,6 +123,46 @@ def test_a_failing_analyzer_is_recorded_and_the_encode_succeeds(clips, tmp_path,
     manifest = encode(clips.cut, tmp_path / "cut.vcf", FAST)
     assert manifest.failures == {"shots": "RuntimeError: detector exploded"}
     assert not any(e.kind is ElementKind.KEYFRAME for e in manifest.elements)
+    assert manifest.stats["kept_frames"] >= 2
+    assert any(e.kind is ElementKind.PATCH for e in encode(
+        clips.moving_box, tmp_path / "box.vcf", FAST).elements)
+
+
+def test_failure_is_logged_with_traceback(clips, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(encode_module, "detect_shots", _raiser(RuntimeError("detector exploded")))
+    with caplog.at_level(logging.WARNING, logger="codec.encode"):
+        encode(clips.cut, tmp_path / "cut.vcf", FAST)
+    record = next(r for r in caplog.records if "shots" in r.getMessage())
+    assert record.exc_info is not None
+
+
+def test_dedup_failure_skips_dependents_but_keeps_keyframes(clips, tmp_path, monkeypatch):
+    monkeypatch.setattr(encode_module, "dedup", _raiser(RuntimeError("dedup exploded")))
+    manifest = encode(clips.moving_box, tmp_path / "box.vcf", FAST)
+    assert manifest.failures == {
+        "dedup": "RuntimeError: dedup exploded",
+        "patches": "skipped: dedup failed",
+    }
+    kinds = {e.kind for e in manifest.elements}
+    assert ElementKind.KEYFRAME in kinds
+    assert ElementKind.PATCH not in kinds
+
+
+def test_dedup_failure_also_skips_ocr(clips, tmp_path, monkeypatch):
+    monkeypatch.setattr(encode_module, "dedup", _raiser(RuntimeError("dedup exploded")))
+    settings = dataclasses.replace(FAST, enable_ocr=True)
+    manifest = encode(clips.cut, tmp_path / "cut.vcf", settings, ocr_engine=object())
+    assert manifest.failures["ocr"] == "skipped: dedup failed"
+    assert any(e.kind is ElementKind.KEYFRAME for e in manifest.elements)
+
+
+def test_ocr_failure_keeps_keyframes_and_patches(clips, tmp_path, monkeypatch):
+    monkeypatch.setattr(encode_module, "ocr_text_elements", _raiser(ValueError("ocr exploded")))
+    settings = dataclasses.replace(FAST, enable_ocr=True)
+    manifest = encode(clips.moving_box, tmp_path / "box.vcf", settings, ocr_engine=object())
+    assert manifest.failures == {"ocr": "ValueError: ocr exploded"}
+    kinds = {e.kind for e in manifest.elements}
+    assert ElementKind.KEYFRAME in kinds and ElementKind.PATCH in kinds
 
 
 def test_speech_failure_is_recorded(clips, tmp_path, monkeypatch):
@@ -84,6 +190,17 @@ def test_encode_directory_writes_stats_once(clips, tmp_path):
     lines = (vcf_dir / "encode_stats.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert set(json.loads(lines[0])) == {"video", "duration_s", "encode_seconds", "failures"}
+
+
+def test_encode_directory_stats_keep_failure_messages(clips, tmp_path, monkeypatch):
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    shutil.copyfile(clips.cut, videos / "vidA.mp4")
+    monkeypatch.setattr(encode_module, "detect_shots", _raiser(RuntimeError("detector exploded")))
+    rows = encode_directory(videos, tmp_path / "vcf", FAST)
+    assert rows[0]["failures"] == {"shots": "RuntimeError: detector exploded"}
+    line = (tmp_path / "vcf" / "encode_stats.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    assert json.loads(line)["failures"] == rows[0]["failures"]
 
 
 def test_cli_encode(clips, tmp_path, capsys):
@@ -129,4 +246,4 @@ def test_whisper_device_is_passed_to_the_loader_and_changes_the_hash(clips, tmp_
     assert seen["args"] == ("tiny", "cpu")
     assert manifest.settings["whisper_device"] == "cpu"
     assert manifest.settings["speech_runtime"]["device"] == "cpu"
-    assert settings.settings_hash() != EncodeSettings(whisper_model="tiny").settings_hash()
+    assert settings.settings_hash() != dataclasses.replace(settings, whisper_device=None).settings_hash()
