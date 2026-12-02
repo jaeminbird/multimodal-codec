@@ -67,7 +67,30 @@ def register_encode_dir(subparsers) -> None:
     parser.set_defaults(handler=_run_encode_dir)
 
 
+def _run_preview(arguments: argparse.Namespace) -> int:
+    from codec.container import read_vcf
+    from codec.render.preview import PREVIEW_RULES, write_preview
+
+    manifest, load_image = read_vcf(arguments.vcf)
+    out_path = write_preview(manifest, load_image, arguments.budget, arguments.out,
+                             image_max_side=arguments.image_max_side,
+                             rules=PREVIEW_RULES[arguments.rules])
+    print(f"wrote {out_path}")
+    return 0
+
+
+def register_preview(subparsers) -> None:
+    parser = subparsers.add_parser("preview", help="write an HTML page of what a model sees")
+    parser.add_argument("vcf")
+    parser.add_argument("--budget", type=int, required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--image-max-side", type=int, default=768)
+    parser.add_argument("--rules", choices=["default", "text_only", "visual_only"], default="default")
+    parser.set_defaults(handler=_run_preview)
+
+
 COMMAND_REGISTRARS: list[Callable[[argparse._SubParsersAction], None]] = [
     register_encode,
     register_encode_dir,
+    register_preview,
 ]
