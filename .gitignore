@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+# media and encoded files never enter the repo (benchmark licensing)
+*.mp4
+*.mkv
+*.webm
+*.wav
+*.vcf
+*.vcf.part
+*.jpg
+*.jpeg
+*.webp
+*.preview.html
+previews/
+data/
+runs/
+results/
