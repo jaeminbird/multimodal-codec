@@ -1,0 +1,29 @@
+{
+  "name": "pilot",
+  "slice": "pilot",
+  "max_usd": 2.0,
+  "arms": [
+    {"name": "question_only", "kind": "question_only", "provider": "claude",
+     "model": "claude-haiku-5-5", "family": "question_only"},
+    {"name": "uniform_32x512", "kind": "uniform_frames", "provider": "claude",
+     "model": "claude-haiku-5-5", "family": "uniform_512", "n_frames": 32, "max_side": 512},
+    {"name": "codec_8k", "kind": "codec", "provider": "claude", "model": "claude-haiku-5-5",
+     "family": "codec", "budget_tokens": 8000},
+    {"name": "codec_8k_batch", "kind": "codec", "provider": "claude",
+     "model": "claude-haiku-5-5", "family": "codec_batch_check", "budget_tokens": 8000,
+     "batch": true},
+    {"name": "transcript_only", "kind": "transcript_only", "provider": "claude",
+     "model": "claude-haiku-5-5", "family": "transcript_only"},
+    {"name": "gemini_static_default", "kind": "gemini_static", "provider": "gemini",
+     "model": "gemini-3.1-flash-lite", "family": "gemini_static_default"},
+    {"name": "gemini_static_low", "kind": "gemini_static", "provider": "gemini",
+     "model": "gemini-3.1-flash-lite", "family": "gemini_static_low", "resolution": "low"},
+    {"name": "gemini_codec_8k", "kind": "codec", "provider": "gemini",
+     "model": "gemini-3.1-flash-lite", "family": "gemini_codec", "budget_tokens": 8000,
+     "resolution": "low"},
+    {"name": "gemini_agentic", "kind": "gemini_agentic", "provider": "gemini",
+     "model": "gemini-3.5-flash-lite", "family": "gemini_agentic",
+     "est_usd_per_question": 0.03,
+     "notes": "Cautious placeholder; replace with the pilot's measured mean."}
+  ]
+}
