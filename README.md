@@ -1,4 +1,4 @@
-# codec
+# multimodal-codec
 
 A model-native video format. A video is encoded once into a ranked stream of
 timestamped elements (shot keyframes, changed-region crops, on-screen text,
@@ -24,3 +24,8 @@ Data (videos, encoded files, run outputs) lives outside the repo in
 
 Benchmark videos, frames, encoded files and previews of benchmark content are
 never committed. Only code, question IDs and aggregate results are published.
+
+## License
+
+Code is MIT licensed; see `LICENSE`. Video-MME videos and other benchmark
+content keep their own licenses and are not covered.
