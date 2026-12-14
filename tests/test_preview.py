@@ -27,3 +27,21 @@ def test_cli_preview(synthetic_vcf, tmp_path):
     html = out_path.read_text(encoding="utf-8")
     assert "<img" not in html
     assert "speech" in html
+
+
+def test_cli_preview_accepts_every_bench_rule_preset(synthetic_vcf, tmp_path):
+    from codec.baselines import RULE_PRESETS
+
+    for name in RULE_PRESETS:
+        out_path = tmp_path / f"{name}.preview.html"
+        assert main(["preview", str(synthetic_vcf.path), "--budget", "800",
+                     "--out", str(out_path), "--rules", name]) == 0
+        assert out_path.exists()
+
+
+def test_cli_preview_rejects_unknown_rules(synthetic_vcf, tmp_path):
+    import pytest
+
+    with pytest.raises(SystemExit):
+        main(["preview", str(synthetic_vcf.path), "--budget", "800",
+              "--out", str(tmp_path / "x.html"), "--rules", "nope"])

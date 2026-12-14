@@ -13,12 +13,6 @@ from codec.rank import RankRules
 from codec.render.claude import claude_element_cost, plan_claude
 from codec.render.common import analysis_frame_size, element_label
 
-PREVIEW_RULES: dict[str, RankRules | None] = {
-    "default": None,
-    "text_only": RankRules(enabled_kinds=frozenset({"text", "speech"})),
-    "visual_only": RankRules(enabled_kinds=frozenset({"keyframe", "patch"})),
-}
-
 PAGE_STYLE = """
 :root { --ink: #1d1d1f; --muted: #6e6e73; --line: #d2d2d7; --paper: #ffffff; }
 @media (prefers-color-scheme: dark) {

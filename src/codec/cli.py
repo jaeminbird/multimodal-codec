@@ -74,13 +74,17 @@ def register_encode_dir(subparsers) -> None:
 
 
 def _run_preview(arguments: argparse.Namespace) -> int:
+    from codec.baselines import RULE_PRESETS
     from codec.container import read_vcf
-    from codec.render.preview import PREVIEW_RULES, write_preview
+    from codec.render.preview import write_preview
 
+    if arguments.rules not in RULE_PRESETS:
+        raise SystemExit(f"codec preview: unknown --rules {arguments.rules!r}; "
+                         f"choose from {', '.join(RULE_PRESETS)}")
     manifest, load_image = read_vcf(arguments.vcf)
     out_path = write_preview(manifest, load_image, arguments.budget, arguments.out,
                              image_max_side=arguments.image_max_side,
-                             rules=PREVIEW_RULES[arguments.rules])
+                             rules=RULE_PRESETS[arguments.rules])
     print(f"wrote {out_path}")
     return 0
 
@@ -91,7 +95,10 @@ def register_preview(subparsers) -> None:
     parser.add_argument("--budget", type=int, required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--image-max-side", type=int, default=768)
-    parser.add_argument("--rules", choices=["default", "text_only", "visual_only"], default="default")
+    # Validated against baselines.RULE_PRESETS in the handler; importing it here would load the
+    # video stack for every command.
+    parser.add_argument("--rules", default="default",
+                        help="a rule preset from codec.baselines.RULE_PRESETS")
     parser.set_defaults(handler=_run_preview)
 
 
@@ -167,10 +174,28 @@ def register_bench(subparsers) -> None:
     run_parser.set_defaults(handler=_run_bench)
 
 
+def _run_report(arguments: argparse.Namespace) -> int:
+    from codec.report import write_report
+
+    written = write_report(arguments.results_dir, arguments.out, arguments.encode_stats)
+    for path in written:
+        print(f"wrote {path}")
+    return 0
+
+
+def register_report(subparsers) -> None:
+    parser = subparsers.add_parser("report", help="build figures and tables from a run")
+    parser.add_argument("results_dir")
+    parser.add_argument("--out", help="output folder (default: <results_dir>/report)")
+    parser.add_argument("--encode-stats", help="encode_stats.jsonl from `codec encode-dir`")
+    parser.set_defaults(handler=_run_report)
+
+
 COMMAND_REGISTRARS: list[Callable[[argparse._SubParsersAction], None]] = [
     register_encode,
     register_encode_dir,
     register_preview,
     register_data,
     register_bench,
+    register_report,
 ]
