@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from pathlib import Path
 
 from codec import __version__
 
@@ -123,9 +124,53 @@ def register_data(subparsers) -> None:
     fetch_parser.set_defaults(handler=_run_data_fetch)
 
 
+def _run_bench(arguments: argparse.Namespace) -> int:
+    from codec.bench import RunPaths, load_config, run
+    from codec.config import data_dir, videomme_dir
+    from codec.data import videomme
+    from codec.models import default_batch_runner, default_clients
+
+    config = load_config(arguments.config)
+    questions = videomme.load_slice(config.slice, videomme.load_questions())
+    out_dir = Path(arguments.out) if arguments.out else data_dir() / "runs" / config.name
+    paths = RunPaths(vcf_dir=videomme_dir() / "vcf", video_dir=videomme_dir() / "videos")
+    clients, batch_runner, uploader = {}, None, None
+    if not arguments.dry_run:
+        clients = default_clients({arm.provider for arm in config.arms if not arm.batch},
+                                  arguments.local_base_url)
+        if any(arm.batch for arm in config.arms):
+            batch_runner = default_batch_runner()
+        if any(arm.kind.startswith("gemini_") for arm in config.arms):
+            uploader = clients["gemini"].upload_video
+    summary = run(config, questions, out_dir, paths=paths, clients=clients,
+                  batch_runner=batch_runner, gemini_uploader=uploader,
+                  dry_run=arguments.dry_run)
+    for arm_name, usd in summary.per_arm_usd.items():
+        print(f"{arm_name:40s} ${usd:9.3f}")
+    print(f"pending requests: {summary.pending_requests}; estimated ${summary.estimated_usd:.2f} "
+          f"of max ${config.max_usd:.2f}")
+    if not arguments.dry_run:
+        print(f"completed {summary.completed_now}, errors {summary.errors_now}; "
+              f"results in {out_dir}")
+    return 0
+
+
+def register_bench(subparsers) -> None:
+    parser = subparsers.add_parser("bench", help="run benchmark experiments")
+    bench_commands = parser.add_subparsers(dest="bench_command", required=True, metavar="command")
+    run_parser = bench_commands.add_parser("run", help="run (or price) an experiment config")
+    run_parser.add_argument("config")
+    run_parser.add_argument("--dry-run", action="store_true",
+                            help="estimate cost and check inputs without calling any model")
+    run_parser.add_argument("--out", help="output folder (default: CODEC_DATA/runs/<name>)")
+    run_parser.add_argument("--local-base-url", default="http://127.0.0.1:8080/v1")
+    run_parser.set_defaults(handler=_run_bench)
+
+
 COMMAND_REGISTRARS: list[Callable[[argparse._SubParsersAction], None]] = [
     register_encode,
     register_encode_dir,
     register_preview,
     register_data,
+    register_bench,
 ]
