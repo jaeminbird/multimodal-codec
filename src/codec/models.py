@@ -34,9 +34,16 @@ DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 # Statuses that mean "keep polling"; every other status is terminal (google-genai 3.6.1 also
 # has incomplete, budget_exceeded, requires_action, idle and requires_continuation).
 GEMINI_PENDING_STATUSES = ("in_progress", "queued")
-GEMINI_POLL_TIMEOUT_S = 600.0
+# Every Gemini request runs as a background interaction and this poll does the waiting. A static
+# or agentic pass over a 30-60 min Video-MME video can take well over 10 min of server time under
+# load; 30 min still bounds a stuck item while leaving room for the longest videos.
+GEMINI_POLL_TIMEOUT_S = 1800.0
 # google-genai 3.6.1 sets no read timeout on the interactions client unless HttpOptions has one.
 GEMINI_HTTP_TIMEOUT_MS = 120_000
+# One attempt means no SDK-level retries (google-genai turns attempts into max_retries =
+# attempts - 1, and by default retries read timeouts, which could re-send a billed request).
+# call_with_retries with is_transient_error is the only retry policy.
+GEMINI_SDK_ATTEMPTS = 1
 GEMINI_UPLOAD_TIMEOUT_S = 600.0
 GEMINI_MEDIA_TYPES = frozenset({"video", "image", "audio", "document"})
 TRANSIENT_STATUS_CODES = frozenset({408, 429})
@@ -253,7 +260,10 @@ def _genai_client():
     from google import genai
     from google.genai import types
 
-    return genai.Client(http_options=types.HttpOptions(timeout=GEMINI_HTTP_TIMEOUT_MS))
+    return genai.Client(http_options=types.HttpOptions(
+        timeout=GEMINI_HTTP_TIMEOUT_MS,
+        retry_options=types.HttpRetryOptions(attempts=GEMINI_SDK_ATTEMPTS),
+    ))
 
 
 class GeminiClient:
@@ -264,14 +274,19 @@ class GeminiClient:
 
     def answer(self, request: dict) -> ModelReply:
         """Create one interaction (retrying only transient errors before it is accepted), then
-        poll it. Once created it is never re-created: a poll timeout, a non-completed status or
-        a completed media request without billed input raises InteractionFailedError."""
+        poll it. Once created it is never re-created: a poll timeout (after a best-effort
+        cancel), a non-completed status or a completed media request without billed input
+        raises InteractionFailedError. Every request is sent with background=True so create
+        returns fast and this bounded poll does the waiting (a synchronous call could outlast the
+        HTTP timeout, and google-genai splits synchronous calls into hops that each bill input)."""
+        request = {**request, "background": True}
         interaction = call_with_retries(partial(self._client.interactions.create, **request),
                                         sleep=self._sleep)
-        if request.get("background"):
+        if interaction.status in GEMINI_PENDING_STATUSES:
             deadline = time.monotonic() + GEMINI_POLL_TIMEOUT_S
             while interaction.status in GEMINI_PENDING_STATUSES:
                 if time.monotonic() > deadline:
+                    self._cancel(interaction.id)
                     raise InteractionFailedError(
                         interaction.id, interaction.status,
                         *_gemini_usage_tokens(getattr(interaction, "usage", None)),
@@ -297,6 +312,13 @@ class GeminiClient:
                                          "completed without billed input tokens; cost unknown")
         return ModelReply(interaction.output_text or "", input_tokens, output_tokens,
                           _to_dict(interaction))
+
+    def _cancel(self, interaction_id: str) -> None:
+        try:
+            self._client.interactions.cancel(interaction_id)
+        except Exception as error:
+            logger.warning("could not cancel Gemini interaction %s: %s: %s", interaction_id,
+                           type(error).__name__, error)
 
     def upload_video(self, path: str | Path) -> tuple[str, str]:
         uploaded = self._client.files.upload(file=str(path))

@@ -318,16 +318,18 @@ def test_gemini_upload_gives_up_after_the_processing_deadline(monkeypatch):
     assert clock["now"] <= models.GEMINI_UPLOAD_TIMEOUT_S + 100.0
 
 
-def test_gemini_client_is_built_with_an_http_timeout(monkeypatch):
-    from google import genai
-
+def test_genai_client_has_an_http_timeout_and_no_sdk_retries(monkeypatch):
     import codec.models as models
 
-    captured = {}
-    monkeypatch.setattr(genai, "Client", lambda **kwargs: captured.update(kwargs) or "client")
-    GeminiClient()
-    assert captured["http_options"].timeout == models.GEMINI_HTTP_TIMEOUT_MS
-    assert models.GEMINI_HTTP_TIMEOUT_MS == 120_000
+    for name in ("GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-used")
+    client = models._genai_client()
+    # The interactions client is built from the parent's HttpOptions; inspect what it got.
+    configuration = client.interactions.sdk_configuration
+    assert configuration.timeout_ms == models.GEMINI_HTTP_TIMEOUT_MS == 120_000
+    assert configuration.retry_config.max_retries == 0
+    assert models.GEMINI_POLL_TIMEOUT_S == 1800.0
 
 
 class TransportError(Exception):
@@ -373,3 +375,43 @@ def test_gemini_poll_error_keeps_the_interaction_id_and_never_re_creates():
     with pytest.raises(InteractionFailedError, match="i9") as raised:
         client.answer({"model": "m", "input": [], "background": True})
     assert raised.value.interaction_id == "i9" and len(created) == 1
+
+
+def test_gemini_poll_timeout_cancels_the_interaction_and_swallows_a_cancel_failure(
+        monkeypatch, caplog):
+    import codec.models as models
+
+    pending = SimpleNamespace(id="i5", status="in_progress", output_text="", usage=None)
+    cancelled = []
+    stub = SimpleNamespace(interactions=SimpleNamespace(
+        create=lambda **request: pending, get=lambda interaction_id: pending,
+        cancel=lambda interaction_id: cancelled.append(interaction_id)))
+    clock = {"now": 0.0}
+    monkeypatch.setattr(models.time, "monotonic", lambda: clock["now"])
+
+    def advance(seconds):
+        clock["now"] += 1000.0
+
+    client = GeminiClient(client=stub, poll_seconds=1.0, sleep=advance)
+    with pytest.raises(InteractionFailedError, match="i5"):
+        client.answer({"model": "m", "input": [], "background": True})
+    assert cancelled == ["i5"]
+
+    def broken_cancel(interaction_id):
+        raise StatusError(500)
+
+    stub.interactions.cancel = broken_cancel
+    clock["now"] = 0.0
+    with caplog.at_level("WARNING"), pytest.raises(InteractionFailedError, match="i5"):
+        client.answer({"model": "m", "input": [], "background": True})
+    assert "cancel" in caplog.text and "i5" in caplog.text
+
+
+def test_gemini_client_always_creates_background_interactions():
+    created = []
+    finished = SimpleNamespace(id="i6", status="completed", output_text="A", usage=gemini_usage())
+    stub = SimpleNamespace(interactions=SimpleNamespace(
+        create=lambda **request: created.append(request) or finished))
+    client = GeminiClient(client=stub, poll_seconds=0.0, sleep=lambda seconds: None)
+    client.answer({"model": "m", "input": VIDEO_INPUT})
+    assert created[0]["background"] is True
