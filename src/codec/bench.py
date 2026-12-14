@@ -11,7 +11,6 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
-from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -33,8 +32,8 @@ from codec.elements import Manifest
 from codec.models import (
     AnswerClient,
     BatchRunner,
+    InteractionFailedError,
     ModelReply,
-    call_with_retries,
     claude_params,
     local_params,
     parse_letter,
@@ -63,6 +62,9 @@ MAX_BATCH_REQUESTS = 10_000
 MAX_BATCH_BYTES = 200 * 1024 * 1024
 GEMINI_GENERATION_CONFIG = {"thinking_level": "minimal"}
 REDACT_MIN_CHARS = 256
+GEMINI_UPLOAD_CACHE_NAME = "gemini_uploads.json"
+# Gemini deletes uploaded files after 48 h; reuse one only while 2 h of that lifetime remain.
+GEMINI_UPLOAD_REUSE_S = 46 * 3600
 
 
 @dataclass(frozen=True)
@@ -231,6 +233,40 @@ def check_slice(out_dir: Path, slice_name: str, questions: pd.DataFrame) -> None
     record_path.write_text(json.dumps(current, indent=1), encoding="utf-8")
 
 
+def read_jsonl(path: Path) -> list[dict]:
+    """Parse a JSON-lines log. A truncated last line (a crash mid-write) is skipped with a
+    warning; an unparseable line anywhere else raises json.JSONDecodeError."""
+    if not path.exists():
+        return []
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = []
+    for number, line in enumerate(lines, start=1):
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            if number != len(lines):
+                raise
+            logger.warning("%s: skipping truncated last line %d: %.80s", path, number, line)
+    return rows
+
+
+def _repair_truncated_tail(path: Path) -> None:
+    """Cut an unparseable, unterminated last line so appended rows start on a fresh line."""
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    if not text or text.endswith("\n"):
+        return
+    head, _, tail = text.rpartition("\n")
+    try:
+        json.loads(tail)
+    except json.JSONDecodeError:
+        logger.warning("%s: removing truncated last line: %.80s", path, tail)
+        path.write_text(head + "\n" if head else "", encoding="utf-8")
+        return
+    path.write_text(text + "\n", encoding="utf-8")
+
+
 def arm_rows(arm: ArmConfig, questions: pd.DataFrame) -> list[dict]:
     rows = questions[questions.duration.isin(arm.durations)]
     if arm.max_questions is not None and len(rows) > arm.max_questions:
@@ -271,12 +307,16 @@ def estimate_request_usd(arm: ArmConfig, est_input_tokens: int) -> float:
 class RequestFactory:
     """Builds and estimates provider requests for one (arm, question) pair, caching per video."""
 
-    def __init__(self, paths: RunPaths, gemini_uploader=None):
+    def __init__(self, paths: RunPaths, gemini_uploader=None,
+                 upload_cache_path: Path | None = None):
         self.paths = paths
         self.gemini_uploader = gemini_uploader
+        self.upload_cache_path = upload_cache_path
         self._encoded: dict[str, tuple[Manifest, ImageLoader]] = {}
         self._info: dict[str, VideoInfo] = {}
-        self._uploads: dict[str, tuple[str, str]] = {}
+        self._uploads: dict[str, dict] = {}
+        if upload_cache_path is not None and upload_cache_path.exists():
+            self._uploads = json.loads(upload_cache_path.read_text(encoding="utf-8"))
 
     def video_path(self, video_key: str) -> Path:
         path = self.paths.video_dir / f"{video_key}.mp4"
@@ -300,9 +340,17 @@ class RequestFactory:
     def upload(self, video_key: str) -> tuple[str, str]:
         if self.gemini_uploader is None:
             raise RuntimeError("Gemini native arms need a gemini_uploader")
-        if video_key not in self._uploads:
-            self._uploads[video_key] = self.gemini_uploader(self.video_path(video_key))
-        return self._uploads[video_key]
+        cached = self._uploads.get(video_key)
+        if cached is None or cached["expires_at"] <= time.time():
+            uri, mime_type = self.gemini_uploader(self.video_path(video_key))
+            uploaded_at = time.time()
+            cached = {"uri": uri, "mime_type": mime_type, "uploaded_at": uploaded_at,
+                      "expires_at": uploaded_at + GEMINI_UPLOAD_REUSE_S}
+            self._uploads[video_key] = cached
+            if self.upload_cache_path is not None:
+                self.upload_cache_path.write_text(json.dumps(self._uploads, indent=1),
+                                                  encoding="utf-8")
+        return cached["uri"], cached["mime_type"]
 
     def estimate_tokens(self, arm: ArmConfig, row: dict) -> int:
         video_key, question, options = row["videoID"], row["question"], list(row["options"])
@@ -336,6 +384,7 @@ class RequestFactory:
             duration = self.info(video_key).duration_s
             return estimate_gemini_static_tokens(duration, fps=arm.fps,
                                                  resolution=arm.resolution) + overhead
+        self.video_path(video_key)  # gemini_agentic: fail fast on a missing video
         return 0  # gemini_agentic: priced per question from the pilot
 
     def build(self, arm: ArmConfig, row: dict) -> dict:
@@ -400,13 +449,14 @@ class ResultStore:
         self.results_path = out_dir / "results.jsonl"
         self.errors_path = out_dir / "errors.jsonl"
         self.raw_dir = out_dir / "raw"
-        self.spent_usd = sum(row["usd"] for row in self.rows())
+        _repair_truncated_tail(self.results_path)
+        _repair_truncated_tail(self.errors_path)
+        # Failed interactions that the API billed carry a "usd" too, so they count as spend.
+        self.spent_usd = (sum(row["usd"] for row in self.rows())
+                          + sum(entry.get("usd", 0.0) for entry in read_jsonl(self.errors_path)))
 
     def rows(self) -> list[dict]:
-        if not self.results_path.exists():
-            return []
-        lines = self.results_path.read_text(encoding="utf-8").splitlines()
-        return [json.loads(line) for line in lines if line.strip()]
+        return read_jsonl(self.results_path)
 
     def completed(self) -> set[tuple[str, str]]:
         return {(row["arm"], row["custom_id"]) for row in self.rows()}
@@ -442,11 +492,21 @@ class ResultStore:
         self.spent_usd += result["usd"]
         return result
 
-    def record_error(self, arm_name: str, custom_id: str, message: str) -> None:
-        entry = {"arm": arm_name, "custom_id": custom_id, "error": message, "time": time.time()}
+    def record_error(self, arm_name: str, custom_id: str, message: str, **details) -> None:
+        entry = {"arm": arm_name, "custom_id": custom_id, "error": message, "time": time.time(),
+                 **details}
         with self.errors_path.open("a", encoding="utf-8") as errors_file:
             errors_file.write(json.dumps(entry) + "\n")
+        self.spent_usd += entry.get("usd", 0.0)
         logger.warning("%s %s failed: %s", arm_name, custom_id, message)
+
+    def record_failed_interaction(self, arm: ArmConfig, custom_id: str,
+                                  error: InteractionFailedError) -> None:
+        usd = request_usd(arm.model, error.input_tokens, error.output_tokens, batch=arm.batch)
+        self.record_error(arm.name, custom_id, f"{type(error).__name__}: {error}",
+                          interaction_id=error.interaction_id, status=error.status,
+                          input_tokens=error.input_tokens, output_tokens=error.output_tokens,
+                          usd=round(usd, 8))
 
 
 class BatchLedger:
@@ -482,13 +542,35 @@ def _stop_if_over_budget(store: ResultStore, max_usd: float) -> None:
         )
 
 
-def _run_sequential(arm, pending, factory, store, client, max_usd, summary, sleep) -> None:
-    for item in pending:
+def _build_or_record(arm, item, factory, store, summary) -> dict | None:
+    """Build and log one request; on failure record an error row and return None."""
+    try:
         request = factory.build(arm, item.row)
         store.write_request(arm.name, item.custom_id, request)
+    except Exception as error:
+        store.record_error(arm.name, item.custom_id,
+                           f"building the request failed: {type(error).__name__}: {error}")
+        summary.errors_now += 1
+        return None
+    return request
+
+
+def _run_sequential(arm, pending, factory, store, client, max_usd, summary) -> None:
+    # No retry here: the clients retry transient errors themselves (the Anthropic and OpenAI
+    # SDKs internally, GeminiClient around interactions.create only), so a retry at this level
+    # could pay twice for a request the API already accepted.
+    for item in pending:
+        request = _build_or_record(arm, item, factory, store, summary)
+        if request is None:
+            continue
         started = time.perf_counter()
         try:
-            reply = call_with_retries(partial(client.answer, request), sleep=sleep)
+            reply = client.answer(request)
+        except InteractionFailedError as error:
+            store.record_failed_interaction(arm, item.custom_id, error)
+            summary.errors_now += 1
+            _stop_if_over_budget(store, max_usd)
+            continue
         except Exception as error:
             store.record_error(arm.name, item.custom_id, f"{type(error).__name__}: {error}")
             summary.errors_now += 1
@@ -537,8 +619,9 @@ def _run_batched(arm, pending, factory, store, batch_runner, max_usd, summary) -
     for item in pending:
         if item.custom_id in recorded:
             continue
-        request = factory.build(arm, item.row)
-        store.write_request(arm.name, item.custom_id, request)
+        request = _build_or_record(arm, item, factory, store, summary)
+        if request is None:
+            continue
         size = len(json.dumps(request))
         if chunk and (len(chunk) >= MAX_BATCH_REQUESTS or chunk_bytes + size > MAX_BATCH_BYTES):
             submit_and_collect(chunk)
@@ -567,14 +650,13 @@ def run(
     batch_runner: BatchRunner | None = None,
     gemini_uploader: Callable[[Path], tuple[str, str]] | None = None,
     dry_run: bool = False,
-    sleep=time.sleep,
 ) -> RunSummary:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     check_slice(out_dir, config.slice, questions)
     store = ResultStore(out_dir)
     done = store.completed()
-    factory = RequestFactory(paths, gemini_uploader)
+    factory = RequestFactory(paths, gemini_uploader, out_dir / GEMINI_UPLOAD_CACHE_NAME)
 
     plan: list[tuple[ArmConfig, list[PendingRequest]]] = []
     per_arm_usd: dict[str, float] = {}
@@ -616,5 +698,5 @@ def run(
             _run_batched(arm, pending, factory, store, batch_runner, config.max_usd, summary)
         else:
             _run_sequential(arm, pending, factory, store, clients[arm.provider],
-                            config.max_usd, summary, sleep)
+                            config.max_usd, summary)
     return summary

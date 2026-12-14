@@ -1,5 +1,6 @@
 import json
 import shutil
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -203,3 +204,145 @@ def test_cli_bench_dry_run(bench_paths, tmp_path, monkeypatch, capsys):
                       "--out", str(tmp_path / "cli_run")])
     assert exit_code == 0
     assert "pending requests: 12" in capsys.readouterr().out
+
+
+AGENTIC_ARM = {"name": "gemini_agentic", "kind": "gemini_agentic", "provider": "gemini",
+               "model": "gemini-3.5-flash-lite", "family": "gemini_agentic",
+               "est_usd_per_question": 0.01}
+
+
+def read_errors(out_dir: Path) -> list[dict]:
+    lines = (out_dir / "errors.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
+class FailingGeminiClient:
+    """Accepts every request, then fails it after the API reported some usage."""
+
+    def __init__(self):
+        self.requests = []
+
+    def answer(self, request):
+        from codec.models import InteractionFailedError
+
+        self.requests.append(request)
+        raise InteractionFailedError(f"int{len(self.requests)}", "incomplete", 40_000, 100,
+                                     "ended with status incomplete")
+
+
+def test_failed_interaction_is_recorded_once_with_its_id_and_cost(bench_paths, tmp_path):
+    from codec.bench import ResultStore
+
+    config = load_config(write_config(tmp_path, arms=[ARMS[4]], name="failing"))
+    gemini = FailingGeminiClient()
+    out_dir = tmp_path / "run"
+    summary = run(config, make_questions(), out_dir, paths=bench_paths,
+                  clients={"gemini": gemini}, gemini_uploader=uploader)
+    assert len(gemini.requests) == 2 and summary.errors_now == 2
+    errors = read_errors(out_dir)
+    assert {error["interaction_id"] for error in errors} == {"int1", "int2"}
+    expected_usd = request_usd(FLASH_LITE, 40_000, 100, batch=False)
+    assert all(error["usd"] == pytest.approx(expected_usd) for error in errors)
+    assert ResultStore(out_dir).spent_usd == pytest.approx(2 * expected_usd)
+
+
+def test_bench_does_not_retry_a_failed_answer_call(bench_paths, tmp_path):
+    calls = []
+
+    class DownClient:
+        def answer(self, request):
+            calls.append(request)
+            raise ConnectionError("connection reset")
+
+    config = load_config(write_config(tmp_path, arms=[ARMS[0]], name="down"))
+    summary = run(config, make_questions(), tmp_path / "run", paths=bench_paths,
+                  clients={"claude": DownClient()})
+    assert len(calls) == 2 and summary.errors_now == 2
+
+
+def test_one_item_whose_build_fails_does_not_block_the_others(bench_paths, tmp_path,
+                                                              monkeypatch):
+    real_build = RequestFactory.build
+
+    def build(self, arm, row):
+        if row["videoID"] == "vidA":
+            raise RuntimeError("Gemini could not process vidA.mp4")
+        return real_build(self, arm, row)
+
+    monkeypatch.setattr(RequestFactory, "build", build)
+    config = load_config(write_config(tmp_path, arms=[ARMS[0], ARMS[1]], name="buildfail"))
+    claude = FakeClient("A")
+    out_dir = tmp_path / "run"
+    summary = run(config, make_questions(), out_dir, paths=bench_paths,
+                  clients={"claude": claude}, batch_runner=FakeBatchRunner(claude))
+    assert summary.completed_now == 2 and summary.errors_now == 2
+    assert {(row["arm"], row["videoID"]) for row in read_results(out_dir)} == {
+        ("question_only", "vidB"), ("codec_2k", "vidB")}
+    errors = read_errors(out_dir)
+    assert {(error["arm"], error["custom_id"]) for error in errors} == {
+        ("question_only", "001-1-r0"), ("codec_2k", "001-1-r0")}
+    assert all("could not process vidA" in error["error"] for error in errors)
+
+
+def test_dry_run_fails_fast_on_a_missing_agentic_video(bench_paths, tmp_path):
+    (bench_paths.video_dir / "vidA.mp4").unlink()
+    config = load_config(write_config(tmp_path, arms=[AGENTIC_ARM], name="agentic"))
+    with pytest.raises(FileNotFoundError, match="vidA"):
+        run(config, make_questions(), tmp_path / "run", paths=bench_paths, dry_run=True)
+
+
+def test_truncated_last_results_line_is_skipped_but_a_bad_middle_line_raises(
+        bench_paths, tmp_path, caplog):
+    from codec.bench import ResultStore
+
+    config = load_config(write_config(tmp_path, arms=[ARMS[0]], name="trunc"))
+    claude = FakeClient("A")
+    out_dir = tmp_path / "run"
+    run(config, make_questions(), out_dir, paths=bench_paths, clients={"claude": claude})
+    results_path = out_dir / "results.jsonl"
+    lines = results_path.read_text(encoding="utf-8").splitlines()
+    results_path.write_text(lines[0] + "\n" + lines[1][:20], encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        again = run(config, make_questions(), out_dir, paths=bench_paths,
+                    clients={"claude": claude})
+    assert "truncated" in caplog.text
+    assert again.completed_now == 1
+    rows = read_results(out_dir)
+    assert sorted(row["custom_id"] for row in rows) == ["001-1-r0", "002-1-r0"]
+
+    results_path.write_text(lines[0][:20] + "\n" + lines[1] + "\n", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        ResultStore(out_dir)
+
+
+def test_gemini_uploads_are_reused_across_runs_until_they_expire(bench_paths, tmp_path,
+                                                                 monkeypatch):
+    import codec.bench as bench
+
+    uploads = []
+
+    def counting_uploader(path: Path) -> tuple[str, str]:
+        uploads.append(path.stem)
+        return uploader(path)
+
+    out_dir = tmp_path / "run"
+    first = load_config(write_config(tmp_path, arms=[ARMS[4]], name="first"))
+    run(first, make_questions(), out_dir, paths=bench_paths, clients={"gemini": FakeClient("B")},
+        gemini_uploader=counting_uploader)
+    assert sorted(uploads) == ["vidA", "vidB"]
+    assert (out_dir / "gemini_uploads.json").exists()
+
+    second_arm = {**ARMS[4], "name": "gemini_static_again"}
+    second = load_config(write_config(tmp_path, arms=[ARMS[4], second_arm], name="second"))
+    run(second, make_questions(), out_dir, paths=bench_paths, clients={"gemini": FakeClient("B")},
+        gemini_uploader=counting_uploader)
+    assert sorted(uploads) == ["vidA", "vidB"]
+
+    real_time = time.time
+    monkeypatch.setattr(bench.time, "time", lambda: real_time() + 48 * 3600)
+    third_arm = {**ARMS[4], "name": "gemini_static_later"}
+    third = load_config(write_config(tmp_path, arms=[ARMS[4], second_arm, third_arm],
+                                     name="third"))
+    run(third, make_questions(), out_dir, paths=bench_paths, clients={"gemini": FakeClient("B")},
+        gemini_uploader=counting_uploader)
+    assert sorted(uploads) == ["vidA", "vidA", "vidB", "vidB"]
