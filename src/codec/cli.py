@@ -94,8 +94,38 @@ def register_preview(subparsers) -> None:
     parser.set_defaults(handler=_run_preview)
 
 
+def _run_data_fetch(arguments: argparse.Namespace) -> int:
+    from codec.config import videomme_dir
+    from codec.data.fetch import (
+        VIDEOMME_BASE_URL,
+        VIDEOMME_CHUNKS,
+        fetch,
+        load_or_build_chunk_index,
+    )
+    from codec.data.videomme import load_questions, load_slice
+
+    questions = load_slice(arguments.slice, load_questions())
+    video_ids = sorted(questions.videoID.unique())
+    where = load_or_build_chunk_index(
+        videomme_dir() / "chunk_index.json", VIDEOMME_BASE_URL, VIDEOMME_CHUNKS
+    )
+    written = fetch(video_ids, videomme_dir() / "videos", where, VIDEOMME_BASE_URL)
+    print(f"slice {arguments.slice}: {len(video_ids)} videos, {len(questions)} questions; "
+          f"fetched {len(written)} new into {videomme_dir() / 'videos'}")
+    return 0
+
+
+def register_data(subparsers) -> None:
+    parser = subparsers.add_parser("data", help="download benchmark questions and videos")
+    data_commands = parser.add_subparsers(dest="data_command", required=True, metavar="command")
+    fetch_parser = data_commands.add_parser("fetch", help="fetch the videos of a slice")
+    fetch_parser.add_argument("--slice", choices=["pilot", "headline", "scale"], required=True)
+    fetch_parser.set_defaults(handler=_run_data_fetch)
+
+
 COMMAND_REGISTRARS: list[Callable[[argparse._SubParsersAction], None]] = [
     register_encode,
     register_encode_dir,
     register_preview,
+    register_data,
 ]
