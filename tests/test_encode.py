@@ -190,7 +190,7 @@ def test_encode_directory_writes_stats_once(clips, tmp_path):
     assert encode_directory(videos, vcf_dir, FAST) == []
     lines = (vcf_dir / "encode_stats.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
-    assert set(json.loads(lines[0])) == {"video", "duration_s", "encode_seconds", "failures"}
+    assert set(json.loads(lines[0])) == {"video", "duration_s", "encode_seconds", "speech_seconds", "failures"}
 
 
 def test_encode_directory_stats_keep_failure_messages(clips, tmp_path, monkeypatch):
@@ -438,9 +438,10 @@ def test_error_rows_share_the_success_row_keys(clips, tmp_path):
     shutil.copyfile(clips.cut, videos / "good.mp4")
     rows = encode_directory(videos, tmp_path / "vcf", FAST)
     by_video = {row["video"]: row for row in rows}
-    assert set(by_video["good"]) == {"video", "duration_s", "encode_seconds", "failures"}
+    assert set(by_video["good"]) == {"video", "duration_s", "encode_seconds", "speech_seconds", "failures"}
     broken = by_video["broken"]
-    assert set(broken) == {"video", "duration_s", "encode_seconds", "failures", "error"}
+    assert set(broken) == {"video", "duration_s", "encode_seconds", "speech_seconds", "failures",
+                          "error"}
     assert broken["duration_s"] is None
     assert broken["failures"] == {"encode": broken["error"]}
 
@@ -464,3 +465,43 @@ def test_parent_speech_is_lazy_and_skips_the_model_for_silent_videos(clips, tmp_
     assert video == tone_a and len(loads) == 1 and len(transcribed) == 1
     video, kwargs = next(stream)
     assert video == tone_b and len(loads) == 1 and len(transcribed) == 2
+
+
+SPEECH_DELAY_S = 0.3
+
+
+def _slow_transcribe(wav_path, model=None, model_size=""):
+    import time
+
+    time.sleep(SPEECH_DELAY_S)
+    return []
+
+
+def test_encode_reports_speech_time_separately_from_analysis(clips, tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setattr(encode_module, "transcribe", _slow_transcribe)
+    started = time.perf_counter()
+    manifest = encode(clips.tone, tmp_path / "tone.vcf", _speech_settings(),
+                      speech_model=FakeSpeechModel())
+    wall_seconds = time.perf_counter() - started
+    assert manifest.stats["speech_seconds"] >= SPEECH_DELAY_S
+    # encode_seconds is the analysis time excluding speech.
+    assert manifest.stats["encode_seconds"] <= wall_seconds - SPEECH_DELAY_S + 0.01
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_every_stats_row_has_speech_seconds_in_both_paths(clips, tmp_path, monkeypatch, workers):
+    monkeypatch.setattr(encode_module, "load_whisper_with_fallback",
+                        lambda *args, **kwargs: FakeSpeechModel())
+    monkeypatch.setattr(encode_module, "transcribe", _slow_transcribe)
+    videos = _folder_with_tones(clips, tmp_path)
+    shutil.copyfile(clips.cut, videos / "silent.mp4")
+    vcf_dir = tmp_path / "vcf"
+    rows = encode_directory(videos, vcf_dir, _speech_settings(), workers=workers)
+    by_video = {row["video"]: row for row in rows}
+    assert by_video["vidA"]["speech_seconds"] >= SPEECH_DELAY_S
+    assert by_video["vidB"]["speech_seconds"] >= SPEECH_DELAY_S
+    assert by_video["silent"]["speech_seconds"] == 0.0
+    lines = (vcf_dir / "encode_stats.jsonl").read_text(encoding="utf-8").splitlines()
+    assert all("speech_seconds" in json.loads(line) for line in lines)

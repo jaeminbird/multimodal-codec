@@ -79,7 +79,7 @@ def test_markdown_table():
 def test_write_report_creates_every_output(tmp_path):
     results_dir = write_synthetic_results(tmp_path / "run")
     stats_path = tmp_path / "encode_stats.jsonl"
-    stats_path.write_text(json.dumps({"video": "x", "duration_s": 120.0, "encode_seconds": 30.0,
+    stats_path.write_text(json.dumps({"video": "yt000", "duration_s": 120.0, "encode_seconds": 30.0,
                                       "failures": []}) + "\n", encoding="utf-8")
     written = write_report(results_dir, encode_stats_path=stats_path)
     names = sorted(path.name for path in written)
@@ -199,3 +199,74 @@ def test_failure_gallery_passes_rules_and_image_side(tmp_path):
     command = gallery.preview_command.iloc[0]
     assert "--rules keyframes" in command and "--image-max-side 512" in command
     assert "--budget 2000" in command
+
+
+def test_encode_time_adds_speech_and_keeps_the_last_row_of_videos_in_the_run(tmp_path):
+    path = tmp_path / "stats.jsonl"
+    rows = [
+        {"video": "a", "duration_s": 60.0, "encode_seconds": 50.0, "speech_seconds": 50.0},
+        {"video": "a", "duration_s": 60.0, "encode_seconds": 10.0, "speech_seconds": 20.0},
+        {"video": "b", "duration_s": 60.0, "encode_seconds": 40.0},
+        {"video": "elsewhere", "duration_s": 60.0, "encode_seconds": 999.0,
+         "speech_seconds": 0.0},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    # a: last row only, 10 + 20 = 30 s per minute; b: no speech_seconds (older row) = 40.
+    assert _encode_time_line(path, video_ids={"a", "b"}) == (
+        "Median 35.0 s of encoding per minute of video over 2 videos.")
+
+
+def test_write_report_encode_time_covers_only_the_run_videos(tmp_path):
+    results_dir = write_synthetic_results(tmp_path / "run")
+    stats_path = tmp_path / "encode_stats.jsonl"
+    rows = [{"video": "yt000", "duration_s": 60.0, "encode_seconds": 6.0, "speech_seconds": 4.0},
+            {"video": "other", "duration_s": 60.0, "encode_seconds": 600.0}]
+    stats_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    write_report(results_dir, encode_stats_path=stats_path)
+    report = (results_dir / "report" / "report.md").read_text(encoding="utf-8")
+    assert "Median 10.0 s of encoding per minute of video over 1 videos." in report
+
+
+def write_slice_and_errors(results_dir, errors):
+    (results_dir / "slice.json").write_text(
+        json.dumps({"slice": "headline", "hash": "x", "questions": 30}), encoding="utf-8")
+    with (results_dir / "errors.jsonl").open("w", encoding="utf-8") as errors_file:
+        for error in errors:
+            errors_file.write(json.dumps(error) + "\n")
+
+
+def test_arm_summary_counts_unresolved_errors_and_expected_questions(tmp_path):
+    from codec.report import load_errors, load_slice_size
+
+    results_dir = write_synthetic_results(tmp_path / "run")
+    results_path = results_dir / "results.jsonl"
+    kept = [line for line in results_path.read_text(encoding="utf-8").splitlines()
+            if not ('"codec_2k"' in line and '"000-1-r0"' in line)]
+    results_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    write_slice_and_errors(results_dir, [
+        {"arm": "codec_2k", "custom_id": "000-1-r0", "error": "boom", "time": 1.0},
+        {"arm": "codec_2k", "custom_id": "000-1-r0", "error": "boom again", "time": 2.0},
+        {"arm": "uniform_8x512", "custom_id": "000-2-r0", "error": "retried", "time": 1.0},
+    ])
+    results = load_results(results_dir)
+    summary = arm_summary(results, load_errors(results_dir), load_slice_size(results_dir))
+    by_arm = summary.set_index("arm")
+    assert by_arm.loc["codec_2k", "unresolved_errors"] == 1
+    assert by_arm.loc["uniform_8x512", "unresolved_errors"] == 0
+    assert (summary.expected_questions == 30).all()
+
+    write_report(results_dir)
+    report = (results_dir / "report" / "report.md").read_text(encoding="utf-8")
+    warnings = [line for line in report.splitlines() if line.startswith("Warning:")]
+    assert len(warnings) == 1
+    assert "codec_2k" in warnings[0] and "29" in warnings[0] and "30" in warnings[0]
+    csv = pd.read_csv(results_dir / "report" / "arm_summary.csv")
+    assert {"unresolved_errors", "expected_questions"} <= set(csv.columns)
+
+
+def test_load_results_skips_a_truncated_last_line(tmp_path):
+    results_dir = write_synthetic_results(tmp_path / "run")
+    results_path = results_dir / "results.jsonl"
+    text = results_path.read_text(encoding="utf-8")
+    results_path.write_text(text + '{"question_id": "009-', encoding="utf-8")
+    assert len(load_results(results_dir)) == len(text.splitlines())

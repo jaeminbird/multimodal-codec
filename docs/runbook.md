@@ -79,7 +79,20 @@ with `"max_questions": 150`. Then:
     uv run codec bench run experiments/headline.json
 
 Interrupted runs resume with the same command; submitted batches are collected, not
-re-sent. Errors are listed in `errors.jsonl` and retried on the next run.
+re-sent, and Gemini uploads less than 46 h old are reused from `gemini_uploads.json`
+in the run directory. Errors are listed in `errors.jsonl` and retried on the next run.
+A request that fails while being built (a missing video, a failed Gemini upload) is an
+error row and the run continues with the other questions. A Gemini interaction that was
+accepted but did not complete (poll timeout, a status such as `incomplete` or
+`budget_exceeded`, or no billed usage) is never re-sent within the run: its error row
+holds the `interaction_id` and any reported usage, and that cost counts toward
+`max_usd`. Look up such an interaction before rerunning, since the rerun pays again.
+
+Warning: never change an arm's parameters (kind, model, budget, frames, resolution,
+rules, repeats, and so on) after it has results in a run directory. Resume skips every
+question the arm already answered, so the old and new settings would be mixed under one
+arm name. Rename the arm instead (for example `codec_8k_v2`); the new name starts from
+scratch and the old rows stay as they were.
 
 ## 4. Scale slice: fetch and encode (about 40 GB more)
 
@@ -98,6 +111,19 @@ total including the headline videos.
 
     uv run codec report E:\codec-data\runs\headline --encode-stats E:\codec-data\videomme\vcf\encode_stats.jsonl
     uv run codec report E:\codec-data\runs\scale_haiku
+
+`arm_summary.csv` and the arms table in `report.md` have `expected_questions` (the
+slice size from `slice.json` times the arm's repeats) and `unresolved_errors` (custom
+ids in `errors.jsonl` with no result row). `report.md` prints a `Warning:` line for any
+arm whose scored requests differ from `expected_questions`; resume the run to retry
+those errors before using the numbers. Arms limited by `durations` or `max_questions`
+expect fewer by design, so their warning is expected.
+
+The encode time line (with `--encode-stats`) counts only the videos in that run, uses
+each video's last successful row in `encode_stats.jsonl`, and adds speech to analysis:
+`encode_seconds` is the analysis time excluding speech and `speech_seconds` the
+transcription time, in both the sequential and the `--workers` path. Rows written before
+`speech_seconds` existed count their speech as 0.
 
 `failures.md` lists questions the codec got wrong and the matched uniform baseline got
 right, with the `codec preview` command for each; pick 10 to 20 for the write-up's

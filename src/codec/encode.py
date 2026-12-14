@@ -112,12 +112,18 @@ def encode(
     speech_elements: list[Element] | None = None,
     speech_runtime: dict | None = None,
     speech_failure: str | None = None,
+    speech_seconds: float | None = None,
 ) -> Manifest:
     """Encode one video.
 
     Speech normally runs here. Callers that transcribe elsewhere (encode_directory with workers > 1
     does it once in the parent) pass `speech_elements` and `speech_runtime`, or `speech_failure`
-    (a "Type: message" string) when that transcription failed.
+    (a "Type: message" string) when that transcription failed, plus the `speech_seconds` that
+    transcription took.
+
+    stats["encode_seconds"] is the analysis time excluding speech; stats["speech_seconds"] is
+    the transcription time (measured here, or the caller's `speech_seconds`; 0 when there was
+    no transcription). Their sum is the full encode time.
     """
     video_path, out_path = Path(video_path), Path(out_path)
     if not force:
@@ -125,6 +131,8 @@ def encode(
         if cached is not None:
             return cached
     started = time.perf_counter()
+    speech_seconds = speech_seconds or 0.0
+    transcribed_here_s = 0.0
     info = probe(video_path)
     analysis_width, analysis_height = fit_within(info.width, info.height, settings.analysis_max_side)
     failures: dict[str, str] = {}
@@ -190,7 +198,12 @@ def encode(
                     settings.whisper_model, device=settings.whisper_device
                 )
             speech_runtime = getattr(speech_model, "codec_runtime", None)
-            elements += _transcribe_video(video_path, speech_model, settings)
+            speech_started = time.perf_counter()
+            try:
+                elements += _transcribe_video(video_path, speech_model, settings)
+            finally:
+                transcribed_here_s = time.perf_counter() - speech_started
+                speech_seconds += transcribed_here_s
         except Exception as error:
             _record_failure(failures, "speech", error, video_path)
 
@@ -215,7 +228,8 @@ def encode(
         },
         failures=failures,
         elements=rank(elements, info.duration_s, DEFAULT_RANK_RULES),
-        stats={"encode_seconds": round(time.perf_counter() - started, 3), "kept_frames": len(kept)},
+        stats={"encode_seconds": round(time.perf_counter() - started - transcribed_here_s, 3),
+               "speech_seconds": round(speech_seconds, 3), "kept_frames": len(kept)},
     )
     write_vcf(out_path, manifest, images)
     return manifest
@@ -253,16 +267,19 @@ def _stats_row(video: Path, manifest: Manifest) -> dict:
         "video": video.stem,
         "duration_s": manifest.duration_s,
         "encode_seconds": manifest.stats["encode_seconds"],
+        "speech_seconds": manifest.stats.get("speech_seconds", 0.0),
         "failures": dict(manifest.failures),
     }
 
 
-def _error_row(video: Path, error: BaseException, encode_seconds: float | None = None) -> dict:
+def _error_row(video: Path, error: BaseException, encode_seconds: float | None = None,
+               speech_seconds: float | None = None) -> dict:
     logger.error("%s: encode failed: %s", video.name, _describe(error), exc_info=error)
     return {
         "video": video.stem,
         "duration_s": None,
         "encode_seconds": encode_seconds,
+        "speech_seconds": speech_seconds,
         "failures": {"encode": _describe(error)},
         "error": _describe(error),
     }
@@ -278,12 +295,15 @@ def _parent_speech(pending: list[Path], settings: EncodeSettings) -> Iterator[tu
 
     Whisper loads lazily, once, when the first video with audio needs it. A load failure or a
     transcription failure is recorded as that video's "speech" failure and the rest continue.
+    A video that was transcribed (or failed while transcribing) also gets "speech_seconds",
+    the transcription time excluding the model load.
     """
     model = None
     runtime = None
     load_failure: str | None = None
     loaded = False
     for video in pending:
+        speech_started = None
         if not settings.enable_speech:
             yield video, {}
             continue
@@ -303,13 +323,18 @@ def _parent_speech(pending: list[Path], settings: EncodeSettings) -> Iterator[tu
             if load_failure is not None:
                 yield video, {"speech_elements": [], "speech_failure": load_failure}
                 continue
-            yield video, {"speech_elements": _transcribe_video(video, model, settings),
-                          "speech_runtime": runtime}
+            speech_started = time.perf_counter()
+            elements = _transcribe_video(video, model, settings)
+            yield video, {"speech_elements": elements, "speech_runtime": runtime,
+                          "speech_seconds": round(time.perf_counter() - speech_started, 3)}
         except Exception as error:
             failures: dict[str, str] = {}
             _record_failure(failures, "speech", error, video)
-            yield video, {"speech_elements": [], "speech_runtime": runtime,
-                          "speech_failure": failures["speech"]}
+            speech = {"speech_elements": [], "speech_runtime": runtime,
+                      "speech_failure": failures["speech"]}
+            if speech_started is not None:
+                speech["speech_seconds"] = round(time.perf_counter() - speech_started, 3)
+            yield video, speech
 
 
 def encode_directory(
@@ -328,10 +353,14 @@ def encode_directory(
     cpu_count / workers OCR threads.
 
     Rows are appended to encode_stats.jsonl as each video finishes (completion order when
-    workers > 1). Every row has the keys video, duration_s, encode_seconds and failures. A video
-    whose encode raises gets duration_s None, failures {"encode": "<Type: message>"}, an extra
-    "error" field with the same message, and encode_seconds set to the elapsed time (None in the
-    parallel path, where it is not measured); the others continue.
+    workers > 1). Every row has the keys video, duration_s, encode_seconds, speech_seconds and
+    failures. In both paths encode_seconds is the analysis time excluding speech (shots, dedup,
+    patches, OCR, ranking, writing) and speech_seconds is the transcription time (0 for a video
+    with no transcription; the Whisper model load is excluded); the full encode time is their
+    sum. A video whose encode raises gets duration_s None, failures {"encode": "<Type:
+    message>"}, an extra "error" field with the same message, and encode_seconds set to the
+    elapsed time (None in the parallel path, where it is not measured) and speech_seconds to
+    the parent's transcription time (None in the sequential path); the others continue.
     """
     if workers < 1:
         raise ValueError(f"workers must be at least 1, got {workers}")
@@ -361,13 +390,13 @@ def encode_directory(
 
         def collect(done) -> None:
             for future in done:
-                video = futures.pop(future)
+                video, speech_seconds = futures.pop(future)
                 try:
                     finish(future.result())
                 except BrokenProcessPool:
                     raise
                 except Exception as error:
-                    finish(_error_row(video, error))
+                    finish(_error_row(video, error, speech_seconds=speech_seconds))
 
         try:
             with ProcessPoolExecutor(
@@ -377,7 +406,7 @@ def encode_directory(
                 for video, speech in _parent_speech(pending, settings):
                     future = pool.submit(_encode_in_worker, str(video),
                                          str(vcf_dir / f"{video.stem}.vcf"), speech)
-                    futures[future] = video
+                    futures[future] = (video, speech.get("speech_seconds", 0.0))
                     collect(wait(list(futures), timeout=0).done)
                 while futures:
                     collect(wait(list(futures), return_when=FIRST_COMPLETED).done)

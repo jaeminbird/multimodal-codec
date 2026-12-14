@@ -20,6 +20,13 @@ for the implementation plan.
 Data (videos, encoded files, run outputs) lives outside the repo in
 `E:\codec-data`; set `CODEC_DATA` to use another folder.
 
+## Running the benchmark
+
+`docs/runbook.md` has the exact order: fetch and encode the videos, run the pilot,
+then the headline and scale configs in `experiments/`, then the report. Every
+`codec bench run` takes `--dry-run` first to print the cost estimate; the run
+refuses to start above the config's `max_usd`.
+
 ## License note
 
 Benchmark videos, frames, encoded files and previews of benchmark content are

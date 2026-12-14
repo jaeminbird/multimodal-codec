@@ -12,6 +12,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from codec.bench import read_jsonl  # noqa: E402
 from codec.config import videomme_dir  # noqa: E402
 from codec.data.videomme import DURATION_ORDER  # noqa: E402
 from codec.stats import cluster_bootstrap_ci, mcnemar  # noqa: E402
@@ -26,20 +27,43 @@ PAIRED_COLUMNS = [
     "baseline_only_correct", "mcnemar_p",
 ]
 SUMMARY_COLUMNS = [
-    "arm", "family", "model", "budget_tokens", "questions", "requests", "accuracy", "ci_low",
-    "ci_high", "unparsed", "mean_input_tokens", "mean_usd", "note",
+    "arm", "family", "model", "budget_tokens", "questions", "requests", "expected_questions",
+    "unresolved_errors", "accuracy", "ci_low", "ci_high", "unparsed", "mean_input_tokens",
+    "mean_usd", "note",
 ]
+STRING_COLUMNS = ("question_id", "video_id", "videoID")
 
 
 def load_results(results_dir: str | Path) -> pd.DataFrame:
+    """results.jsonl as a frame; a truncated last line is skipped (see bench.read_jsonl)."""
     path = Path(results_dir) / "results.jsonl"
     if not path.exists():
         raise FileNotFoundError(f"no results at {path}")
-    results = pd.read_json(path, lines=True,
-                           dtype={"question_id": str, "video_id": str, "videoID": str})
+    results = pd.DataFrame(read_jsonl(path))
     if results.empty:
         raise ValueError(f"{path} is empty")
-    return results
+    present = [column for column in STRING_COLUMNS if column in results.columns]
+    return results.astype({column: str for column in present})
+
+
+def load_errors(results_dir: str | Path) -> pd.DataFrame:
+    """errors.jsonl (one row per failed attempt: arm, custom_id, error, time, ...) as a frame."""
+    errors = pd.DataFrame(read_jsonl(Path(results_dir) / "errors.jsonl"))
+    if errors.empty:
+        return pd.DataFrame(columns=["arm", "custom_id", "error"])
+    return errors
+
+
+def load_slice_size(results_dir: str | Path) -> int | None:
+    """The question count bench recorded in slice.json, or None when there is no slice.json."""
+    path = Path(results_dir) / "slice.json"
+    if not path.exists():
+        return None
+    return int(json.loads(path.read_text(encoding="utf-8"))["questions"])
+
+
+def _repeat_of(custom_id: str) -> int:
+    return int(custom_id.rsplit("-r", 1)[1])
 
 
 def blind_letter_accuracy(results: pd.DataFrame) -> tuple[str, float]:
@@ -63,9 +87,20 @@ def scored_rows(results: pd.DataFrame) -> pd.DataFrame:
     return scored
 
 
-def arm_summary(results: pd.DataFrame) -> pd.DataFrame:
+def arm_summary(
+    results: pd.DataFrame, errors: pd.DataFrame | None = None, slice_questions: int | None = None
+) -> pd.DataFrame:
+    """One row per arm.
+
+    unresolved_errors counts custom ids in errors.jsonl that have no row in results.jsonl.
+    expected_questions is slice_questions times the arm's repeats (highest repeat seen in its
+    results or errors, plus one), or None without slice_questions. Arms limited by durations
+    or max_questions legitimately expect fewer.
+    """
     rows = []
     scored_all = scored_rows(results)
+    if errors is None:
+        errors = pd.DataFrame(columns=["arm", "custom_id"])
     for arm, group in results.groupby("arm", sort=True):
         first = group.iloc[0]
         scored = scored_all[scored_all.arm == arm]
@@ -73,11 +108,16 @@ def arm_summary(results: pd.DataFrame) -> pd.DataFrame:
             point = low = high = float("nan")
         else:
             point, low, high = cluster_bootstrap_ci(scored, "correct", "video_id")
+        error_ids = set(errors[errors.arm == arm].custom_id)
+        unresolved = error_ids - set(group.custom_id)
+        repeats = max([int(group.repeat.max())] + [_repeat_of(cid) for cid in error_ids]) + 1
         rows.append({
             "unparsed": int(scored.letter.isna().sum()),
             "arm": arm, "family": first.family, "kind": first.kind, "rules": first.rules,
             "model": first.model, "budget_tokens": int(first.budget_tokens),
             "questions": int(group.question_id.nunique()), "requests": len(group),
+            "expected_questions": None if slice_questions is None else slice_questions * repeats,
+            "unresolved_errors": len(unresolved),
             "accuracy": point, "ci_low": low, "ci_high": high,
             "mean_input_tokens": float(group.input_tokens.mean()),
             "mean_usd": float(group.usd.mean()), "total_usd": float(group.usd.sum()),
@@ -231,21 +271,52 @@ def plot_accuracy_by_duration(results: pd.DataFrame, out_path: Path) -> Path:
     return out_path
 
 
-def _encode_time_line(encode_stats_path: Path) -> str:
-    lines = encode_stats_path.read_text(encoding="utf-8").splitlines()
-    parsed = [json.loads(line) for line in lines if line.strip()]
+def _encode_time_line(encode_stats_path: Path, video_ids: set[str] | None = None) -> str:
+    """Median encode time per minute of video, counting analysis plus speech.
+
+    Only videos in video_ids (when given) count, and only each video's last successful row
+    (a re-encode supersedes earlier rows). Rows written before speech_seconds existed count
+    their speech as 0.
+    """
+    parsed = read_jsonl(encode_stats_path)
+    if video_ids is not None:
+        parsed = [row for row in parsed if row["video"] in video_ids]
     # Error rows carry an "error" key, a null duration_s and possibly a null encode_seconds.
     succeeded = [row for row in parsed if "error" not in row]
     if not succeeded:
         return f"No successfully encoded videos ({len(parsed)} error rows)."
-    stats = pd.DataFrame(succeeded)
+    stats = pd.DataFrame(succeeded).drop_duplicates("video", keep="last")
+    if "speech_seconds" not in stats.columns:
+        stats["speech_seconds"] = 0.0
     # A zero or null duration has no per-minute rate; skip it rather than divide by zero.
     stats = stats[stats.duration_s.notna() & (stats.duration_s > 0)]
     if stats.empty:
         return "No encoded videos with a positive duration."
-    per_minute = stats.encode_seconds / (stats.duration_s / 60.0)
+    total_seconds = stats.encode_seconds + stats.speech_seconds.fillna(0.0)
+    per_minute = total_seconds / (stats.duration_s / 60.0)
     return (f"Median {per_minute.median():.1f} s of encoding per minute of video "
             f"over {len(stats)} videos.")
+
+
+def _coverage_warnings(results: pd.DataFrame, errors: pd.DataFrame,
+                       summary: pd.DataFrame) -> list[str]:
+    """One "Warning:" line per arm whose scored request count is not the expected count, and
+    per arm that has errors but no results at all."""
+    scored_counts = scored_rows(results).groupby("arm").size()
+    lines = []
+    for row in summary.itertuples():
+        if row.expected_questions is None or pd.isna(row.expected_questions):
+            continue
+        scored = int(scored_counts.get(row.arm, 0))
+        if scored != int(row.expected_questions):
+            lines.append(
+                f"Warning: arm {row.arm} has {scored} scored requests but "
+                f"{int(row.expected_questions)} expected (slice questions x repeats); "
+                f"{row.unresolved_errors} unresolved errors in errors.jsonl."
+            )
+    for arm in sorted(set(errors.arm) - set(summary.arm)):
+        lines.append(f"Warning: arm {arm} has errors in errors.jsonl and no results.")
+    return [*lines, ""] if lines else []
 
 
 def write_report(
@@ -257,7 +328,8 @@ def write_report(
     out_dir = Path(out_dir) if out_dir else results_dir / "report"
     out_dir.mkdir(parents=True, exist_ok=True)
     results = load_results(results_dir)
-    summary = arm_summary(results)
+    errors = load_errors(results_dir)
+    summary = arm_summary(results, errors, load_slice_size(results_dir))
     paired = paired_comparisons(results, summary)
     blind_letter, blind_accuracy = blind_letter_accuracy(results)
     references = {f"blind letter {blind_letter}": blind_accuracy}
@@ -292,6 +364,7 @@ def write_report(
         "",
         markdown_table(summary[SUMMARY_COLUMNS]),
         "",
+        *_coverage_warnings(results, errors, summary),
         f'Note: arms marked "{NOT_TRANSCRIPT_CONTROLLED}" do not use the shared faster-whisper '
         "transcript that the other arms use." if (summary.note != "").any() else "",
         "",
@@ -304,7 +377,8 @@ def write_report(
         "",
     ]
     if encode_stats_path is not None:
-        report_lines += ["## Encode time", "", _encode_time_line(Path(encode_stats_path)), ""]
+        encode_line = _encode_time_line(Path(encode_stats_path), set(results.videoID))
+        report_lines += ["## Encode time", "", encode_line, ""]
     report_lines += [
         "## Figures",
         "",
