@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 
 import numpy as np
@@ -17,10 +18,17 @@ def create_ocr_engine(det_max_side: int = 960, threads: int | None = None):
     """RapidOCR with detection bounded to det_max_side (the default config upscales to 736 minimum)."""
     from rapidocr import RapidOCR
 
-    params: dict[str, object] = {"Det.limit_type": "max", "Det.limit_side_len": det_max_side}
+    params: dict[str, object] = {
+        "Global.log_level": "error",
+        "Det.limit_type": "max",
+        "Det.limit_side_len": det_max_side,
+    }
     if threads is not None:
         params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
-    return RapidOCR(params=params)
+    engine = RapidOCR(params=params)
+    # "The text detection result is empty" is logged at WARNING for every blank frame; keep errors.
+    logging.getLogger("RapidOCR").setLevel(logging.ERROR)
+    return engine
 
 
 def read_lines(engine, frame: np.ndarray, min_confidence: float) -> list[str]:

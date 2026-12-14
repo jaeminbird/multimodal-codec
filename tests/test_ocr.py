@@ -98,3 +98,14 @@ def test_min_alnum_is_configurable():
     engine = ScriptedEngine([["B", "0", "★"]])
     elements = ocr_text_elements(blank_frames(1), engine=engine, end_time=1.0, min_alnum=1)
     assert sorted(element.text for element in elements) == ["0", "B"]
+
+
+def test_engine_silences_rapidocr_warnings_but_not_errors(monkeypatch):
+    import logging
+
+    logger = logging.getLogger("RapidOCR")
+    monkeypatch.setattr(logger, "level", logging.WARNING)
+    params = _capture_rapidocr_params(monkeypatch)
+    assert params["Global.log_level"] == "error"
+    assert not logger.isEnabledFor(logging.WARNING)
+    assert logger.isEnabledFor(logging.ERROR)

@@ -408,3 +408,59 @@ def test_encode_uses_given_speech_elements_instead_of_transcribing(clips, tmp_pa
     assert manifest.failures == {}
     assert [e.text for e in manifest.elements if e.kind is ElementKind.SPEECH] == ["hi"]
     assert manifest.settings["speech_runtime"] == {"device": "cuda"}
+
+
+def _fake_ocr_factory(det_max_side, threads):
+    from types import SimpleNamespace
+
+    return lambda image: SimpleNamespace(txts=("HELLO FAKE",), scores=(0.99,))
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_parallel_workers_load_ocr_through_the_initializer(clips, tmp_path, workers):
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    shutil.copyfile(clips.cut, videos / "vidA.mp4")
+    shutil.copyfile(clips.moving_box, videos / "vidB.mp4")
+    settings = dataclasses.replace(FAST, enable_ocr=True)
+    vcf_dir = tmp_path / "vcf"
+    rows = encode_directory(videos, vcf_dir, settings, workers=workers, _ocr_factory=_fake_ocr_factory)
+    assert all(row["failures"] == {} for row in rows)
+    for name in ("vidA", "vidB"):
+        manifest = read_vcf(vcf_dir / f"{name}.vcf")[0]
+        assert [e.text for e in manifest.elements if e.kind is ElementKind.TEXT] == ["HELLO FAKE"]
+
+
+def test_error_rows_share_the_success_row_keys(clips, tmp_path):
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    (videos / "broken.mp4").write_bytes(b"")
+    shutil.copyfile(clips.cut, videos / "good.mp4")
+    rows = encode_directory(videos, tmp_path / "vcf", FAST)
+    by_video = {row["video"]: row for row in rows}
+    assert set(by_video["good"]) == {"video", "duration_s", "encode_seconds", "failures"}
+    broken = by_video["broken"]
+    assert set(broken) == {"video", "duration_s", "encode_seconds", "failures", "error"}
+    assert broken["duration_s"] is None
+    assert broken["failures"] == {"encode": broken["error"]}
+
+
+def test_parent_speech_is_lazy_and_skips_the_model_for_silent_videos(clips, tmp_path, monkeypatch):
+    loads = []
+    transcribed = []
+    monkeypatch.setattr(encode_module, "load_whisper_with_fallback",
+                        lambda *args, **kwargs: loads.append(1) or FakeSpeechModel())
+    monkeypatch.setattr(encode_module, "transcribe",
+                        lambda wav_path, **kwargs: transcribed.append(wav_path) or [])
+    silent = tmp_path / "silent.mp4"
+    shutil.copyfile(clips.cut, silent)
+    tone_a, tone_b = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    shutil.copyfile(clips.tone, tone_a)
+    shutil.copyfile(clips.tone, tone_b)
+    stream = encode_module._parent_speech([silent, tone_a, tone_b], _speech_settings())
+    video, kwargs = next(stream)
+    assert video == silent and kwargs == {"speech_elements": []} and loads == []
+    video, kwargs = next(stream)
+    assert video == tone_a and len(loads) == 1 and len(transcribed) == 1
+    video, kwargs = next(stream)
+    assert video == tone_b and len(loads) == 1 and len(transcribed) == 2

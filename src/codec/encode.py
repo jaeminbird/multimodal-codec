@@ -8,8 +8,8 @@ import logging
 import os
 import tempfile
 import time
-from collections.abc import Sequence
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections.abc import Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -170,7 +170,7 @@ def encode(
         else:
             try:
                 if ocr_engine is None:
-                    ocr_engine = create_ocr_engine(settings.ocr_det_max_side, os.cpu_count())
+                    ocr_engine = create_ocr_engine(settings.ocr_det_max_side)
                 elements += ocr_text_elements(
                     _thin_for_ocr(kept, settings.ocr_min_interval_s),
                     settings.ocr_min_confidence,
@@ -224,10 +224,10 @@ def encode(
 _WORKER: dict = {}
 
 
-def _init_worker(settings: EncodeSettings, workers: int) -> None:
+def _init_worker(settings: EncodeSettings, workers: int, ocr_factory=None) -> None:
     """Load this process's OCR engine once. Workers never load Whisper."""
     _WORKER["settings"] = settings
-    _WORKER["ocr_engine"] = _load_ocr(settings, max(1, (os.cpu_count() or 1) // workers))
+    _WORKER["ocr_engine"] = _load_ocr(settings, max(1, (os.cpu_count() or 1) // workers), ocr_factory)
 
 
 def _encode_in_worker(video: str, out_path: str, speech: dict) -> dict:
@@ -241,10 +241,11 @@ def _load_speech(settings: EncodeSettings):
     return load_whisper_with_fallback(settings.whisper_model, device=settings.whisper_device)
 
 
-def _load_ocr(settings: EncodeSettings, threads: int | None = None):
+def _load_ocr(settings: EncodeSettings, threads: int | None = None, factory=None):
+    """Build the OCR engine; `factory(det_max_side, threads)` replaces create_ocr_engine (tests)."""
     if not settings.enable_ocr:
         return None
-    return create_ocr_engine(settings.ocr_det_max_side, threads)
+    return (factory or create_ocr_engine)(settings.ocr_det_max_side, threads)
 
 
 def _stats_row(video: Path, manifest: Manifest) -> dict:
@@ -256,9 +257,15 @@ def _stats_row(video: Path, manifest: Manifest) -> dict:
     }
 
 
-def _error_row(video: Path, error: BaseException) -> dict:
+def _error_row(video: Path, error: BaseException, encode_seconds: float | None = None) -> dict:
     logger.error("%s: encode failed: %s", video.name, _describe(error), exc_info=error)
-    return {"video": video.stem, "error": _describe(error)}
+    return {
+        "video": video.stem,
+        "duration_s": None,
+        "encode_seconds": encode_seconds,
+        "failures": {"encode": _describe(error)},
+        "error": _describe(error),
+    }
 
 
 def _append_stats(stats_path: Path, row: dict) -> None:
@@ -266,26 +273,43 @@ def _append_stats(stats_path: Path, row: dict) -> None:
         stats_file.write(json.dumps(row) + "\n")
 
 
-def _parent_speech(pending: list[Path], settings: EncodeSettings) -> dict[Path, dict]:
-    """Transcribe every pending video once, sequentially, in this process. Returns encode kwargs."""
-    model = load_whisper_with_fallback(settings.whisper_model, device=settings.whisper_device)
-    runtime = getattr(model, "codec_runtime", None)
-    results: dict[Path, dict] = {}
+def _parent_speech(pending: list[Path], settings: EncodeSettings) -> Iterator[tuple[Path, dict]]:
+    """Yield (video, encode kwargs) one video at a time, transcribing in this process.
+
+    Whisper loads lazily, once, when the first video with audio needs it. A load failure or a
+    transcription failure is recorded as that video's "speech" failure and the rest continue.
+    """
+    model = None
+    runtime = None
+    load_failure: str | None = None
+    loaded = False
     for video in pending:
+        if not settings.enable_speech:
+            yield video, {}
+            continue
         try:
             if not probe(video).has_audio:
-                results[video] = {"speech_elements": []}
+                yield video, {"speech_elements": []}
                 continue
-            results[video] = {
-                "speech_elements": _transcribe_video(video, model, settings),
-                "speech_runtime": runtime,
-            }
+            if not loaded:
+                loaded = True
+                try:
+                    model = load_whisper_with_fallback(settings.whisper_model,
+                                                       device=settings.whisper_device)
+                    runtime = getattr(model, "codec_runtime", None)
+                except Exception as error:
+                    load_failure = _describe(error)
+                    logger.warning("speech model failed to load: %s", load_failure, exc_info=True)
+            if load_failure is not None:
+                yield video, {"speech_elements": [], "speech_failure": load_failure}
+                continue
+            yield video, {"speech_elements": _transcribe_video(video, model, settings),
+                          "speech_runtime": runtime}
         except Exception as error:
             failures: dict[str, str] = {}
             _record_failure(failures, "speech", error, video)
-            results[video] = {"speech_elements": [], "speech_runtime": runtime,
-                              "speech_failure": failures["speech"]}
-    return results
+            yield video, {"speech_elements": [], "speech_runtime": runtime,
+                          "speech_failure": failures["speech"]}
 
 
 def encode_directory(
@@ -293,14 +317,21 @@ def encode_directory(
     vcf_dir: str | Path,
     settings: EncodeSettings = DEFAULT_ENCODE_SETTINGS,
     workers: int = 1,
+    _ocr_factory=None,
 ) -> list[dict]:
     """Encode every .mp4 in videos_dir that is not already cached; return one stats row per video.
 
-    `workers` parallelizes the CPU analyzers (OCR, shots, dedup, patches). Speech runs once in the
-    parent process on the GPU, sequentially, before the workers start; workers never load Whisper.
-    Each worker uses about cpu_count / workers OCR threads. Rows are appended to encode_stats.jsonl
-    as each video finishes. A video whose encode raises gets a row with an "error" field and the
-    others continue.
+    `workers` parallelizes the CPU analyzers (OCR, shots, dedup, patches). Speech runs in the
+    parent process on the GPU, one video at a time, and each video is handed to the worker pool as
+    soon as its transcription is done, so GPU and CPU work overlap. Whisper loads once, lazily,
+    when the first video with audio needs it; workers never load Whisper. Each worker uses about
+    cpu_count / workers OCR threads.
+
+    Rows are appended to encode_stats.jsonl as each video finishes (completion order when
+    workers > 1). Every row has the keys video, duration_s, encode_seconds and failures. A video
+    whose encode raises gets duration_s None, failures {"encode": "<Type: message>"}, an extra
+    "error" field with the same message, and encode_seconds set to the elapsed time (None in the
+    parallel path, where it is not measured); the others continue.
     """
     if workers < 1:
         raise ValueError(f"workers must be at least 1, got {workers}")
@@ -325,34 +356,41 @@ def encode_directory(
                         row["encode_seconds"])
 
     if workers > 1:
-        speech = {video: {} for video in pending}
-        if settings.enable_speech:
-            speech = _parent_speech(pending, settings)
         pool_size = min(workers, len(pending))
+        futures: dict = {}
+
+        def collect(done) -> None:
+            for future in done:
+                video = futures.pop(future)
+                try:
+                    finish(future.result())
+                except BrokenProcessPool:
+                    raise
+                except Exception as error:
+                    finish(_error_row(video, error))
+
         try:
             with ProcessPoolExecutor(
-                max_workers=pool_size, initializer=_init_worker, initargs=(settings, pool_size)
+                max_workers=pool_size, initializer=_init_worker,
+                initargs=(settings, pool_size, _ocr_factory),
             ) as pool:
-                futures = {
-                    pool.submit(_encode_in_worker, str(video), str(vcf_dir / f"{video.stem}.vcf"),
-                                speech[video]): video
-                    for video in pending
-                }
-                for future in as_completed(futures):
-                    try:
-                        finish(future.result())
-                    except BrokenProcessPool:
-                        raise
-                    except Exception as error:
-                        finish(_error_row(futures[future], error))
+                for video, speech in _parent_speech(pending, settings):
+                    future = pool.submit(_encode_in_worker, str(video),
+                                         str(vcf_dir / f"{video.stem}.vcf"), speech)
+                    futures[future] = video
+                    collect(wait(list(futures), timeout=0).done)
+                while futures:
+                    collect(wait(list(futures), return_when=FIRST_COMPLETED).done)
         except BrokenProcessPool as error:
             raise RuntimeError(
-                "a worker process died (often out of memory); try a lower --workers"
+                "a worker process died: often out of memory (try a lower --workers), or a worker "
+                "initializer failed (for example the OCR model could not load)"
             ) from error
         return rows
     speech_model = _load_speech(settings)
-    ocr_engine = _load_ocr(settings)
+    ocr_engine = _load_ocr(settings, None, _ocr_factory)
     for video in pending:
+        started = time.perf_counter()
         try:
             manifest = encode(
                 video, vcf_dir / f"{video.stem}.vcf", settings,
@@ -360,5 +398,5 @@ def encode_directory(
             )
             finish(_stats_row(video, manifest))
         except Exception as error:
-            finish(_error_row(video, error))
+            finish(_error_row(video, error, round(time.perf_counter() - started, 3)))
     return rows
