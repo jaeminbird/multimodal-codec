@@ -68,6 +68,11 @@ This step is required before step 3. From `docs/calibration.md`:
 
 Commit both changes.
 
+Gate: the pilot must finish with 0 errors on `gemini_static_default`,
+`gemini_static_low` and `gemini_codec_8k`. Every Gemini request is sent as a background
+interaction, which so far is checked only against the SDK source; errors on these arms
+mean the API refuses that mode and the client must be fixed before step 3.
+
 ## 3. Headline run (cap $25)
 
     uv run codec bench run experiments/headline.json --dry-run
@@ -91,7 +96,8 @@ up such an interaction before rerunning, since the rerun pays again. A poll that
 30 minutes also asks Gemini to cancel the interaction. Every Gemini request is a
 background interaction and the SDK's own retries are off, so no request is silently
 re-sent. A request that fails because Gemini no longer has its uploaded file drops that
-file from `gemini_uploads.json`, so the next run uploads it again.
+file from `gemini_uploads.json` when the error names the file, so the next run uploads
+it again.
 
 Warning: never change an arm's parameters (kind, model, budget, frames, resolution,
 rules, repeats, and so on) after it has results in a run directory. Resume skips every
