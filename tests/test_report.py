@@ -5,6 +5,8 @@ import pandas as pd
 
 from codec.cli import main
 from codec.report import (
+    _encode_time_line,
+    _paired_first_repeat,
     arm_summary,
     blind_letter_accuracy,
     load_results,
@@ -12,6 +14,7 @@ from codec.report import (
     paired_comparisons,
     write_report,
 )
+from codec.stats import mcnemar
 
 HAIKU = "claude-haiku-5-5"
 ARMS = [
@@ -109,12 +112,69 @@ def test_encode_time_line_skips_error_rows(tmp_path):
     assert "No successfully encoded videos" in _encode_time_line(path)
 
 
-def test_paired_comparisons_drop_unanswered_rows(tmp_path):
+def test_unparsed_reply_counts_as_wrong_everywhere(tmp_path):
     results = load_results(write_synthetic_results(tmp_path / "run"))
-    unanswered = (results.arm == "codec_2k") & (results.question_id == "000-1")
-    results.loc[unanswered, "letter"] = None
+    mask = (results.arm == "codec_2k") & (results.question_id == "000-1")
+    results.loc[mask, "letter"] = None
+    results.loc[mask, "correct"] = True  # a stale stored value must not be trusted
+    summary = arm_summary(results)
+    paired = paired_comparisons(results, summary).set_index("codec_arm")
+    by_arm = summary.set_index("arm")
+    assert by_arm.loc["codec_2k", "unparsed"] == 1
+    assert by_arm.loc["uniform_8x512", "unparsed"] == 0
+    assert paired.loc["codec_2k", "questions"] == 30
+    codec_rows = results[results.arm == "codec_2k"]
+    expected = float((codec_rows.letter == codec_rows.answer).mean())
+    assert abs(by_arm.loc["codec_2k", "accuracy"] - expected) < 1e-9
+    assert abs(paired.loc["codec_2k", "codec_accuracy"] - expected) < 1e-9
+
+
+def test_error_rows_are_excluded_but_unparsed_are_not(tmp_path):
+    results = load_results(write_synthetic_results(tmp_path / "run"))
+    results["error"] = None
+    results.loc[(results.arm == "codec_2k") & (results.question_id == "000-1"), "error"] = "boom"
     paired = paired_comparisons(results, arm_summary(results))
     assert paired.set_index("codec_arm").loc["codec_2k", "questions"] == 29
+
+
+def test_pairing_follows_question_id_not_row_order():
+    def row(arm, qid, correct):
+        return {"arm": arm, "question_id": qid, "repeat": 0, "video_id": qid, "letter": "A",
+                "correct": correct}
+
+    codec_truth = {"q1": True, "q2": True, "q3": False, "q4": False, "q5": True}
+    base_truth = {"q1": True, "q2": False, "q3": True, "q4": False, "q5": False}
+    codec_rows = [row("c", q, v) for q, v in codec_truth.items() if q != "q4"]
+    base_rows = [row("b", q, v) for q, v in base_truth.items() if q != "q5"]
+    base_rows.reverse()
+    results = pd.DataFrame(codec_rows + base_rows)
+    joined = _paired_first_repeat(results, "c", "b", ["question_id", "video_id", "letter", "correct"])
+    # Intersection of {q1,q2,q3,q5} and {q1,q2,q3,q4} is q1..q3.
+    assert sorted(joined.question_id) == ["q1", "q2", "q3"]
+    codec_only, baseline_only, _ = mcnemar(joined.correct_baseline, joined.correct_codec)
+    assert (codec_only, baseline_only) == (1, 1)  # q2 codec only, q3 baseline only
+    summary = pd.DataFrame([
+        {"arm": "c", "kind": "codec", "model": "m", "mean_input_tokens": 100.0, "accuracy": 0.5},
+        {"arm": "b", "kind": "uniform_frames", "model": "m", "mean_input_tokens": 100.0,
+         "accuracy": 0.5},
+    ])
+    paired = paired_comparisons(results, summary)
+    assert paired.loc[0, "questions"] == 3
+    assert (paired.loc[0, "codec_only_correct"], paired.loc[0, "baseline_only_correct"]) == (1, 1)
+
+
+def test_encode_time_line_skips_zero_and_null_duration(tmp_path):
+    path = tmp_path / "stats.jsonl"
+    rows = [
+        {"video": "a", "duration_s": 60.0, "encode_seconds": 10.0},
+        {"video": "z", "duration_s": 0.0, "encode_seconds": 5.0},
+        {"video": "n", "duration_s": None, "encode_seconds": 5.0},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert _encode_time_line(path) == (
+        "Median 10.0 s of encoding per minute of video over 1 videos.")
+    path.write_text(json.dumps(rows[1]) + "\n", encoding="utf-8")
+    assert "No encoded videos with a positive duration" in _encode_time_line(path)
 
 
 def test_gemini_agentic_is_labelled_and_gemini_codec_has_no_gallery(tmp_path):

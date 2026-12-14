@@ -27,7 +27,7 @@ PAIRED_COLUMNS = [
 ]
 SUMMARY_COLUMNS = [
     "arm", "family", "model", "budget_tokens", "questions", "requests", "accuracy", "ci_low",
-    "ci_high", "mean_input_tokens", "mean_usd", "note",
+    "ci_high", "unparsed", "mean_input_tokens", "mean_usd", "note",
 ]
 
 
@@ -48,12 +48,33 @@ def blind_letter_accuracy(results: pd.DataFrame) -> tuple[str, float]:
     return letter, float((questions.answer == letter).mean())
 
 
+def scored_rows(results: pd.DataFrame) -> pd.DataFrame:
+    """The one scoring rule shared by every table and plot.
+
+    API errors (a non-null "error" column) are missing data and are dropped. A reply with no
+    parseable letter is a wrong answer, never a missing row: it stays, with correct forced to
+    False whatever value was stored.
+    """
+    scored = results
+    if "error" in scored.columns:
+        scored = scored[scored["error"].isna()]
+    scored = scored.copy()
+    scored["correct"] = scored["letter"].notna() & scored["correct"].fillna(False).astype(bool)
+    return scored
+
+
 def arm_summary(results: pd.DataFrame) -> pd.DataFrame:
     rows = []
+    scored_all = scored_rows(results)
     for arm, group in results.groupby("arm", sort=True):
         first = group.iloc[0]
-        point, low, high = cluster_bootstrap_ci(group, "correct", "video_id")
+        scored = scored_all[scored_all.arm == arm]
+        if scored.empty:
+            point = low = high = float("nan")
+        else:
+            point, low, high = cluster_bootstrap_ci(scored, "correct", "video_id")
         rows.append({
+            "unparsed": int(scored.letter.isna().sum()),
             "arm": arm, "family": first.family, "kind": first.kind, "rules": first.rules,
             "model": first.model, "budget_tokens": int(first.budget_tokens),
             "questions": int(group.question_id.nunique()), "requests": len(group),
@@ -68,16 +89,14 @@ def arm_summary(results: pd.DataFrame) -> pd.DataFrame:
 def _paired_first_repeat(
     results: pd.DataFrame, left_arm: str, right_arm: str, left_columns: list[str]
 ) -> pd.DataFrame:
-    """Join two arms on question_id over repeat 0, keeping only usable rows.
+    """Join two arms on question_id over repeat 0, using the shared scored_rows rule.
 
     stats.accuracy and stats.mcnemar coerce with bool() and only check lengths, so the pairing
-    must be right here: rows carrying an error or with no parsed answer letter are dropped, then
-    the two arms are inner-joined on question_id so every pair is the same question.
+    must be right here. Only rows that are API errors (the error column) are excluded. A reply
+    with no parseable letter stays in the pairing as a wrong answer (correct forced to False).
+    The two arms are then inner-joined on question_id so every pair is the same question.
     """
-    usable = results[results["repeat"] == 0]
-    if "error" in usable.columns:
-        usable = usable[usable["error"].isna()]
-    usable = usable[usable["letter"].notna()].drop_duplicates(["arm", "question_id"])
+    usable = scored_rows(results[results["repeat"] == 0]).drop_duplicates(["arm", "question_id"])
     left = usable[usable.arm == left_arm][left_columns]
     right = usable[usable.arm == right_arm][["question_id", "letter", "correct"]]
     joined = left.merge(right, on="question_id", suffixes=("_codec", "_baseline"))
@@ -188,6 +207,7 @@ def plot_accuracy_vs_tokens(summary: pd.DataFrame, references: dict[str, float],
 
 
 def plot_accuracy_by_duration(results: pd.DataFrame, out_path: Path) -> Path:
+    results = scored_rows(results)
     durations = [d for d in DURATION_ORDER if d in set(results.duration)]
     figure, axes = plt.subplots(1, len(durations), figsize=(5 * len(durations), 4),
                                 sharey=True, squeeze=False)
@@ -219,6 +239,10 @@ def _encode_time_line(encode_stats_path: Path) -> str:
     if not succeeded:
         return f"No successfully encoded videos ({len(parsed)} error rows)."
     stats = pd.DataFrame(succeeded)
+    # A zero or null duration has no per-minute rate; skip it rather than divide by zero.
+    stats = stats[stats.duration_s.notna() & (stats.duration_s > 0)]
+    if stats.empty:
+        return "No encoded videos with a positive duration."
     per_minute = stats.encode_seconds / (stats.duration_s / 60.0)
     return (f"Median {per_minute.median():.1f} s of encoding per minute of video "
             f"over {len(stats)} videos.")
