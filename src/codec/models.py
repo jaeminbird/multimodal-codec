@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -34,6 +35,15 @@ DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 # has incomplete, budget_exceeded, requires_action, idle and requires_continuation).
 GEMINI_PENDING_STATUSES = ("in_progress", "queued")
 GEMINI_POLL_TIMEOUT_S = 600.0
+# google-genai 3.6.1 sets no read timeout on the interactions client unless HttpOptions has one.
+GEMINI_HTTP_TIMEOUT_MS = 120_000
+GEMINI_UPLOAD_TIMEOUT_S = 600.0
+GEMINI_MEDIA_TYPES = frozenset({"video", "image", "audio", "document"})
+TRANSIENT_STATUS_CODES = frozenset({408, 429})
+TRANSIENT_ERROR_NAMES = frozenset({"APIConnectionError", "TransportError"})
+# A read timeout means the request was sent and may have been accepted and billed.
+SENT_TIMEOUT_NAMES = frozenset({"ReadTimeout"})
+UNSENT_TIMEOUT_NAMES = frozenset({"ConnectTimeout", "PoolTimeout", "WriteTimeout"})
 CLAUDE_MAX_RETRIES = 5
 _LETTER_PATTERN = re.compile(r"\b([A-D])\b")
 
@@ -96,6 +106,47 @@ def local_params(rendered: RenderedRequest) -> dict:
     return {"model": LOCAL_MODEL, "system": rendered.system, "messages": rendered.messages}
 
 
+class InteractionFailedError(RuntimeError):
+    """A Gemini interaction that was accepted (and may be billed) but gave no usable answer.
+
+    Never retried: retrying would create, and pay for, a new interaction. Carries the
+    interaction id and whatever usage the API reported so the caller can book the cost.
+    """
+
+    def __init__(self, interaction_id: str, status: str | None, input_tokens: int,
+                 output_tokens: int, message: str):
+        super().__init__(f"Gemini interaction {interaction_id}: {message}")
+        self.interaction_id = interaction_id
+        self.status = status
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+
+
+def is_transient_error(error: BaseException) -> bool:
+    """True for errors raised before a request was accepted that are worth retrying:
+    connection failures, connect timeouts, HTTP 408, 429 and 5xx. A read timeout (or an SDK
+    timeout whose cause is unknown) is not: the request may already have been billed."""
+    if isinstance(error, InteractionFailedError):
+        return False
+    chain, cause = [], error
+    while cause is not None and len(chain) < 8:
+        chain.append(cause)
+        cause = cause.__cause__
+    names = {cls.__name__ for link in chain for cls in type(link).__mro__}
+    if names & SENT_TIMEOUT_NAMES:
+        return False
+    if "APITimeoutError" in names and not names & UNSENT_TIMEOUT_NAMES:
+        return False
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(error, "code", None)
+    if isinstance(status, int):
+        return status in TRANSIENT_STATUS_CODES or status >= 500
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+    return any(cls.__name__ in TRANSIENT_ERROR_NAMES for cls in type(error).__mro__)
+
+
 def call_with_retries[T](
     function: Callable[[], T],
     *,
@@ -103,11 +154,12 @@ def call_with_retries[T](
     first_delay_s: float = 2.0,
     sleep: Callable[[float], None] = time.sleep,
 ) -> T:
+    """Call function, retrying only transient errors (is_transient_error) with backoff."""
     for attempt in range(1, attempts + 1):
         try:
             return function()
         except Exception as error:
-            if attempt == attempts:
+            if attempt == attempts or not is_transient_error(error):
                 raise
             delay = first_delay_s * 2 ** (attempt - 1)
             logger.warning("attempt %d/%d failed (%s); retrying in %.0f s",
@@ -181,45 +233,80 @@ class ClaudeBatchRunner:
         return outcomes
 
 
+def _gemini_usage_tokens(usage) -> tuple[int, int]:
+    if usage is None:
+        return 0, 0
+    output_tokens = (
+        (usage.total_output_tokens or 0)
+        + (usage.total_thought_tokens or 0)
+        + (usage.total_tool_use_tokens or 0)
+    )
+    return usage.total_input_tokens or 0, output_tokens
+
+
+def _has_media(request: dict) -> bool:
+    return any(isinstance(item, dict) and item.get("type") in GEMINI_MEDIA_TYPES
+               for item in request.get("input") or ())
+
+
+def _genai_client():
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(http_options=types.HttpOptions(timeout=GEMINI_HTTP_TIMEOUT_MS))
+
+
 class GeminiClient:
     def __init__(self, client=None, poll_seconds: float = 5.0, sleep=time.sleep):
-        if client is None:
-            from google import genai
-
-            client = genai.Client()
-        self._client = client
+        self._client = client if client is not None else _genai_client()
         self._poll_seconds = poll_seconds
         self._sleep = sleep
 
     def answer(self, request: dict) -> ModelReply:
-        interaction = self._client.interactions.create(**request)
+        """Create one interaction (retrying only transient errors before it is accepted), then
+        poll it. Once created it is never re-created: a poll timeout, a non-completed status or
+        a completed media request without billed input raises InteractionFailedError."""
+        interaction = call_with_retries(partial(self._client.interactions.create, **request),
+                                        sleep=self._sleep)
         if request.get("background"):
             deadline = time.monotonic() + GEMINI_POLL_TIMEOUT_S
             while interaction.status in GEMINI_PENDING_STATUSES:
                 if time.monotonic() > deadline:
-                    raise TimeoutError(
-                        f"Gemini interaction {interaction.id} still {interaction.status} "
-                        f"after {GEMINI_POLL_TIMEOUT_S:.0f} s"
+                    raise InteractionFailedError(
+                        interaction.id, interaction.status,
+                        *_gemini_usage_tokens(getattr(interaction, "usage", None)),
+                        f"still {interaction.status} after {GEMINI_POLL_TIMEOUT_S:.0f} s",
                     )
                 self._sleep(self._poll_seconds)
-                interaction = self._client.interactions.get(interaction.id)
+                try:
+                    interaction = call_with_retries(
+                        partial(self._client.interactions.get, interaction.id), sleep=self._sleep)
+                except Exception as error:
+                    raise InteractionFailedError(
+                        interaction.id, interaction.status, 0, 0,
+                        f"polling failed: {type(error).__name__}: {error}",
+                    ) from error
         status = getattr(interaction, "status", "completed")
+        usage = getattr(interaction, "usage", None)
+        input_tokens, output_tokens = _gemini_usage_tokens(usage)
         if status not in (None, "completed"):
-            raise RuntimeError(f"Gemini interaction {interaction.id} ended with status {status}")
-        usage = interaction.usage
-        output_tokens = (
-            (usage.total_output_tokens or 0)
-            + (usage.total_thought_tokens or 0)
-            + (usage.total_tool_use_tokens or 0)
-        )
-        return ModelReply(interaction.output_text or "", usage.total_input_tokens or 0,
-                          output_tokens, _to_dict(interaction))
+            raise InteractionFailedError(interaction.id, status, input_tokens, output_tokens,
+                                         f"ended with status {status}")
+        if usage is None or (input_tokens == 0 and _has_media(request)):
+            raise InteractionFailedError(interaction.id, status, input_tokens, output_tokens,
+                                         "completed without billed input tokens; cost unknown")
+        return ModelReply(interaction.output_text or "", input_tokens, output_tokens,
+                          _to_dict(interaction))
 
     def upload_video(self, path: str | Path) -> tuple[str, str]:
         uploaded = self._client.files.upload(file=str(path))
+        deadline = time.monotonic() + GEMINI_UPLOAD_TIMEOUT_S
         while uploaded.state.name != "ACTIVE":
             if uploaded.state.name == "FAILED":
                 raise RuntimeError(f"Gemini could not process {path}")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Gemini file {uploaded.name} for {path} still "
+                                   f"{uploaded.state.name} after {GEMINI_UPLOAD_TIMEOUT_S:.0f} s")
             self._sleep(self._poll_seconds)
             uploaded = self._client.files.get(name=uploaded.name)
         return uploaded.uri, uploaded.mime_type

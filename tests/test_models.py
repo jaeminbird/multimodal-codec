@@ -9,10 +9,12 @@ from codec.models import (
     FakeBatchRunner,
     FakeClient,
     GeminiClient,
+    InteractionFailedError,
     ModelReply,
     call_with_retries,
     claude_params,
     claude_to_openai_messages,
+    is_transient_error,
     local_params,
     parse_letter,
 )
@@ -177,9 +179,14 @@ def test_gemini_poll_times_out_when_the_interaction_never_finishes(monkeypatch):
     def advance(seconds):
         clock["now"] += 100.0
 
+    created = []
+    stub.interactions.create = lambda **request: created.append(request) or pending
     client = GeminiClient(client=stub, poll_seconds=1.0, sleep=advance)
-    with pytest.raises(TimeoutError, match="i1"):
+    with pytest.raises(InteractionFailedError, match="i1") as raised:
         client.answer({"model": "m", "input": [], "background": True})
+    assert raised.value.interaction_id == "i1"
+    assert len(created) == 1
+    assert not is_transient_error(raised.value)
 
 
 def test_gemini_upload_waits_for_active():
@@ -200,3 +207,169 @@ def test_fake_clients_record_requests():
     outcomes = runner.results(batch_id)
     assert outcomes["x"].text == "D" and outcomes["y"].text == "A"
     assert len(fake.requests) == 2
+
+
+class StatusError(Exception):
+    def __init__(self, status_code):
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+class APIConnectionError(Exception):
+    pass
+
+
+def test_is_transient_error_classifies_by_status_and_type():
+    assert is_transient_error(ConnectionError("reset"))
+    assert is_transient_error(TimeoutError("connect timed out"))
+    assert is_transient_error(APIConnectionError("no route"))
+    assert is_transient_error(StatusError(429))
+    assert is_transient_error(StatusError(503))
+    assert not is_transient_error(StatusError(400))
+    assert not is_transient_error(ValueError("bad request body"))
+    assert not is_transient_error(InteractionFailedError("i1", "incomplete", 10, 0, "ended"))
+
+
+def test_call_with_retries_does_not_retry_non_transient_errors():
+    calls, delays = [], []
+
+    def broken():
+        calls.append(1)
+        raise StatusError(400)
+
+    with pytest.raises(StatusError):
+        call_with_retries(broken, sleep=delays.append)
+    assert len(calls) == 1 and delays == []
+
+
+def gemini_usage(input_tokens=500):
+    return SimpleNamespace(total_input_tokens=input_tokens, total_output_tokens=2,
+                           total_thought_tokens=0, total_tool_use_tokens=0)
+
+
+def test_gemini_non_completed_status_is_created_once_and_carries_usage():
+    created = []
+    pending = SimpleNamespace(id="i7", status="in_progress", output_text="", usage=None)
+    ended = SimpleNamespace(id="i7", status="incomplete", output_text="",
+                            usage=gemini_usage(400))
+    stub = SimpleNamespace(interactions=SimpleNamespace(
+        create=lambda **request: created.append(request) or pending,
+        get=lambda interaction_id: ended))
+    client = GeminiClient(client=stub, poll_seconds=0.0, sleep=lambda seconds: None)
+    with pytest.raises(InteractionFailedError, match="incomplete") as raised:
+        client.answer({"model": "m", "input": [], "background": True})
+    assert len(created) == 1
+    error = raised.value
+    assert (error.interaction_id, error.status) == ("i7", "incomplete")
+    assert (error.input_tokens, error.output_tokens) == (400, 2)
+
+
+def test_gemini_transient_create_error_is_retried_but_a_client_error_is_not():
+    attempts, delays = [], []
+    finished = SimpleNamespace(id="i2", status="completed", output_text="C", usage=gemini_usage())
+
+    def flaky_create(**request):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise StatusError(503)
+        return finished
+
+    stub = SimpleNamespace(interactions=SimpleNamespace(create=flaky_create))
+    client = GeminiClient(client=stub, poll_seconds=0.0, sleep=delays.append)
+    assert client.answer({"model": "m", "input": []}).text == "C"
+    assert len(attempts) == 2 and len(delays) == 1
+
+    rejected = []
+    stub.interactions.create = lambda **request: rejected.append(1) or (_ for _ in ()).throw(
+        StatusError(400))
+    with pytest.raises(StatusError):
+        client.answer({"model": "m", "input": []})
+    assert len(rejected) == 1
+
+
+VIDEO_INPUT = [{"type": "video", "uri": "files/1", "mime_type": "video/mp4"},
+               {"type": "text", "text": "question"}]
+
+
+@pytest.mark.parametrize("usage", [None, gemini_usage(0)])
+def test_gemini_completed_media_request_without_billed_input_is_an_error(usage):
+    finished = SimpleNamespace(id="i3", status="completed", output_text="A", usage=usage)
+    stub = SimpleNamespace(interactions=SimpleNamespace(create=lambda **request: finished))
+    client = GeminiClient(client=stub, poll_seconds=0.0, sleep=lambda seconds: None)
+    with pytest.raises(InteractionFailedError, match="i3"):
+        client.answer({"model": "m", "input": VIDEO_INPUT})
+
+
+def test_gemini_upload_gives_up_after_the_processing_deadline(monkeypatch):
+    import codec.models as models
+
+    processing = SimpleNamespace(name="files/1", state=SimpleNamespace(name="PROCESSING"))
+    stub = SimpleNamespace(files=SimpleNamespace(upload=lambda file: processing,
+                                                 get=lambda name: processing))
+    clock = {"now": 0.0}
+    monkeypatch.setattr(models.time, "monotonic", lambda: clock["now"])
+
+    def advance(seconds):
+        clock["now"] += 100.0
+
+    client = GeminiClient(client=stub, poll_seconds=1.0, sleep=advance)
+    with pytest.raises(TimeoutError, match="files/1"):
+        client.upload_video("video.mp4")
+    assert clock["now"] <= models.GEMINI_UPLOAD_TIMEOUT_S + 100.0
+
+
+def test_gemini_client_is_built_with_an_http_timeout(monkeypatch):
+    from google import genai
+
+    import codec.models as models
+
+    captured = {}
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: captured.update(kwargs) or "client")
+    GeminiClient()
+    assert captured["http_options"].timeout == models.GEMINI_HTTP_TIMEOUT_MS
+    assert models.GEMINI_HTTP_TIMEOUT_MS == 120_000
+
+
+class TransportError(Exception):
+    pass
+
+
+class ReadTimeout(TransportError):
+    pass
+
+
+class ConnectTimeout(TransportError):
+    pass
+
+
+class APITimeoutError(APIConnectionError):
+    pass
+
+
+def test_a_read_timeout_after_the_request_was_sent_is_not_retried():
+    # Named like the httpx2 and google-genai classes; classification goes by class name.
+    def wrapped(cause):
+        error = APITimeoutError("timed out")
+        error.__cause__ = cause
+        return error
+
+    assert not is_transient_error(ReadTimeout("read timed out"))
+    assert not is_transient_error(wrapped(ReadTimeout("read timed out")))
+    assert not is_transient_error(APITimeoutError("timed out, cause unknown"))
+    assert is_transient_error(wrapped(ConnectTimeout("connect timed out")))
+    assert is_transient_error(TransportError("connection refused"))
+
+
+def test_gemini_poll_error_keeps_the_interaction_id_and_never_re_creates():
+    created = []
+    pending = SimpleNamespace(id="i9", status="in_progress", output_text="", usage=None)
+
+    def broken_get(interaction_id):
+        raise StatusError(404)
+
+    stub = SimpleNamespace(interactions=SimpleNamespace(
+        create=lambda **request: created.append(request) or pending, get=broken_get))
+    client = GeminiClient(client=stub, poll_seconds=0.0, sleep=lambda seconds: None)
+    with pytest.raises(InteractionFailedError, match="i9") as raised:
+        client.answer({"model": "m", "input": [], "background": True})
+    assert raised.value.interaction_id == "i9" and len(created) == 1

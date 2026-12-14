@@ -25,6 +25,7 @@ VIDEOMME_BASE_URL = (
 VIDEOMME_CHUNKS = tuple(f"videos_chunked_{index:02d}.zip" for index in range(1, 21))
 VIDEOMME_MEMBER_TEMPLATE = "data/{video_id}.mp4"
 COPY_BLOCK_BYTES = 16 << 20
+HTTP_TIMEOUT_S = 60
 
 
 class RangeFile(io.RawIOBase):
@@ -32,7 +33,8 @@ class RangeFile(io.RawIOBase):
 
     def __init__(self, url: str):
         super().__init__()
-        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD")) as response:
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"),
+                                    timeout=HTTP_TIMEOUT_S) as response:
             self.url = response.geturl()
             self.size = int(response.headers["Content-Length"])
         self.position = 0
@@ -64,7 +66,7 @@ class RangeFile(io.RawIOBase):
             return b""
         end = min(self.position + size, self.size) - 1
         request = urllib.request.Request(self.url, headers={"Range": f"bytes={self.position}-{end}"})
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
             if response.status != 206:
                 raise OSError(f"{self.url}: server ignored the Range header (HTTP {response.status})")
             data = response.read()

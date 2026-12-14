@@ -89,3 +89,23 @@ def test_chunk_index_is_cached(zip_server, tmp_path):
     first = load_or_build_chunk_index(index_path, base_url, ["chunk_01.zip"])
     assert index_path.exists()
     assert load_or_build_chunk_index(index_path, "http://127.0.0.1:9/", ["x.zip"]) == first
+
+
+def test_every_urlopen_call_has_a_timeout(zip_server, monkeypatch):
+    import urllib.request
+
+    from codec.data import fetch as fetch_module
+
+    real_urlopen = urllib.request.urlopen
+    timeouts = []
+
+    def recording_urlopen(request, *args, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return real_urlopen(request, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", recording_urlopen)
+    base_url, _ = zip_server
+    remote = RangeFile(base_url + "chunk_01.zip")
+    remote.read(2)
+    assert timeouts == [fetch_module.HTTP_TIMEOUT_S] * 2
+    assert fetch_module.HTTP_TIMEOUT_S == 60
