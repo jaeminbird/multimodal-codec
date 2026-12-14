@@ -6,11 +6,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import random
 import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import pandas as pd
@@ -63,6 +64,7 @@ MAX_BATCH_BYTES = 200 * 1024 * 1024
 GEMINI_GENERATION_CONFIG = {"thinking_level": "minimal"}
 REDACT_MIN_CHARS = 256
 GEMINI_UPLOAD_CACHE_NAME = "gemini_uploads.json"
+PLAN_NAME = "plan.json"
 # Gemini deletes uploaded files after 48 h; reuse one only while 2 h of that lifetime remain.
 GEMINI_UPLOAD_REUSE_S = 46 * 3600
 
@@ -267,6 +269,24 @@ def _repair_truncated_tail(path: Path) -> None:
     path.write_text(text + "\n", encoding="utf-8")
 
 
+def _write_json_atomically(path: Path, value) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=1), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def write_plan(out_dir: Path, config: BenchConfig, questions: pd.DataFrame) -> None:
+    """Record each arm's expected request count and settings in plan.json for the report.
+    Arms from earlier configs in the same run directory are kept; this config's arms replace
+    their entries."""
+    path = out_dir / PLAN_NAME
+    plan = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    for arm in config.arms:
+        plan[arm.name] = {"expected_requests": len(arm_rows(arm, questions)) * arm.repeats,
+                          "config": asdict(arm)}
+    _write_json_atomically(path, plan)
+
+
 def arm_rows(arm: ArmConfig, questions: pd.DataFrame) -> list[dict]:
     rows = questions[questions.duration.isin(arm.durations)]
     if arm.max_questions is not None and len(rows) > arm.max_questions:
@@ -347,10 +367,25 @@ class RequestFactory:
             cached = {"uri": uri, "mime_type": mime_type, "uploaded_at": uploaded_at,
                       "expires_at": uploaded_at + GEMINI_UPLOAD_REUSE_S}
             self._uploads[video_key] = cached
-            if self.upload_cache_path is not None:
-                self.upload_cache_path.write_text(json.dumps(self._uploads, indent=1),
-                                                  encoding="utf-8")
+            self._save_uploads()
         return cached["uri"], cached["mime_type"]
+
+    def forget_upload_if_named(self, video_key: str, message: str) -> None:
+        """Drop the cached upload of video_key when an error message names its file, so a
+        file the server already deleted is uploaded again on the next run."""
+        cached = self._uploads.get(video_key)
+        if cached is None:
+            return
+        uri = cached["uri"]
+        file_name = "files/" + uri.rsplit("files/", 1)[1] if "files/" in uri else uri
+        if uri in message or file_name in message:
+            logger.warning("dropping cached Gemini upload %s for %s", uri, video_key)
+            del self._uploads[video_key]
+            self._save_uploads()
+
+    def _save_uploads(self) -> None:
+        if self.upload_cache_path is not None:
+            _write_json_atomically(self.upload_cache_path, self._uploads)
 
     def estimate_tokens(self, arm: ArmConfig, row: dict) -> int:
         video_key, question, options = row["videoID"], row["question"], list(row["options"])
@@ -436,11 +471,10 @@ class RequestFactory:
 
     @staticmethod
     def _gemini_request(arm: ArmConfig, items: list[dict]) -> dict:
-        request = {"model": arm.model, "input": items,
-                   "generation_config": dict(GEMINI_GENERATION_CONFIG)}
-        if arm.kind == "gemini_agentic":
-            request["background"] = True
-        return request
+        # Always background: create returns at once and GeminiClient's bounded poll waits, so
+        # a slow request never hits the HTTP timeout and the SDK never re-sends a paid call.
+        return {"model": arm.model, "input": items,
+                "generation_config": dict(GEMINI_GENERATION_CONFIG), "background": True}
 
 
 class ResultStore:
@@ -500,13 +534,19 @@ class ResultStore:
         self.spent_usd += entry.get("usd", 0.0)
         logger.warning("%s %s failed: %s", arm_name, custom_id, message)
 
-    def record_failed_interaction(self, arm: ArmConfig, custom_id: str,
+    def record_failed_interaction(self, arm: ArmConfig, item: PendingRequest,
                                   error: InteractionFailedError) -> None:
-        usd = request_usd(arm.model, error.input_tokens, error.output_tokens, batch=arm.batch)
-        self.record_error(arm.name, custom_id, f"{type(error).__name__}: {error}",
+        """Book a failed interaction's cost: the reported usage, or, when the API reported no
+        input tokens (usage unknown), the arm's estimate with usd_estimated true."""
+        usage_known = error.input_tokens > 0
+        if usage_known:
+            usd = request_usd(arm.model, error.input_tokens, error.output_tokens, batch=arm.batch)
+        else:
+            usd = estimate_request_usd(arm, item.est_input_tokens)
+        self.record_error(arm.name, item.custom_id, f"{type(error).__name__}: {error}",
                           interaction_id=error.interaction_id, status=error.status,
                           input_tokens=error.input_tokens, output_tokens=error.output_tokens,
-                          usd=round(usd, 8))
+                          usd=round(usd, 8), usd_estimated=not usage_known)
 
 
 class BatchLedger:
@@ -548,8 +588,9 @@ def _build_or_record(arm, item, factory, store, summary) -> dict | None:
         request = factory.build(arm, item.row)
         store.write_request(arm.name, item.custom_id, request)
     except Exception as error:
-        store.record_error(arm.name, item.custom_id,
-                           f"building the request failed: {type(error).__name__}: {error}")
+        message = f"building the request failed: {type(error).__name__}: {error}"
+        store.record_error(arm.name, item.custom_id, message)
+        factory.forget_upload_if_named(item.row["videoID"], message)
         summary.errors_now += 1
         return None
     return request
@@ -567,12 +608,14 @@ def _run_sequential(arm, pending, factory, store, client, max_usd, summary) -> N
         try:
             reply = client.answer(request)
         except InteractionFailedError as error:
-            store.record_failed_interaction(arm, item.custom_id, error)
+            store.record_failed_interaction(arm, item, error)
             summary.errors_now += 1
             _stop_if_over_budget(store, max_usd)
             continue
         except Exception as error:
-            store.record_error(arm.name, item.custom_id, f"{type(error).__name__}: {error}")
+            message = f"{type(error).__name__}: {error}"
+            store.record_error(arm.name, item.custom_id, message)
+            factory.forget_upload_if_named(item.row["videoID"], message)
             summary.errors_now += 1
             continue
         store.record(arm, item, reply, latency_s=round(time.perf_counter() - started, 3))
@@ -654,6 +697,7 @@ def run(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     check_slice(out_dir, config.slice, questions)
+    write_plan(out_dir, config, questions)
     store = ResultStore(out_dir)
     done = store.completed()
     factory = RequestFactory(paths, gemini_uploader, out_dir / GEMINI_UPLOAD_CACHE_NAME)

@@ -346,3 +346,72 @@ def test_gemini_uploads_are_reused_across_runs_until_they_expire(bench_paths, tm
     run(third, make_questions(), out_dir, paths=bench_paths, clients={"gemini": FakeClient("B")},
         gemini_uploader=counting_uploader)
     assert sorted(uploads) == ["vidA", "vidA", "vidB", "vidB"]
+
+
+def test_every_gemini_arm_creates_background_interactions(bench_paths, tmp_path):
+    config = load_config(write_config(tmp_path, arms=[ARMS[4], ARMS[5], AGENTIC_ARM],
+                                      name="gemini"))
+    gemini = FakeClient("B")
+    run(config, make_questions(), tmp_path / "run", paths=bench_paths,
+        clients={"gemini": gemini}, gemini_uploader=uploader)
+    assert len(gemini.requests) == 6
+    assert all(request["background"] is True for request in gemini.requests)
+
+
+def test_failed_interaction_with_unknown_usage_books_the_estimate(bench_paths, tmp_path):
+    from codec.bench import ResultStore, estimate_request_usd
+    from codec.models import InteractionFailedError
+
+    class TimedOutClient:
+        def answer(self, request):
+            raise InteractionFailedError("int9", "in_progress", 0, 0, "still in_progress")
+
+    config = load_config(write_config(tmp_path, arms=[AGENTIC_ARM], name="unknown"))
+    out_dir = tmp_path / "run"
+    run(config, make_questions(), out_dir, paths=bench_paths,
+        clients={"gemini": TimedOutClient()}, gemini_uploader=uploader)
+    errors = read_errors(out_dir)
+    expected = estimate_request_usd(config.arms[0], 0)
+    assert all(error["usd"] == pytest.approx(expected) for error in errors)
+    assert all(error["usd_estimated"] is True for error in errors)
+    assert ResultStore(out_dir).spent_usd == pytest.approx(2 * expected)
+
+
+def test_run_writes_the_plan_even_on_a_dry_run(bench_paths, tmp_path):
+    capped = {**ARMS[0], "name": "capped", "max_questions": 1}
+    repeated = {**ARMS[2], "repeats": 3}
+    config = load_config(write_config(tmp_path, arms=[capped, repeated], name="plan"))
+    out_dir = tmp_path / "run"
+    run(config, make_questions(), out_dir, paths=bench_paths, dry_run=True)
+    plan = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
+    assert plan["capped"]["expected_requests"] == 1
+    assert plan["uniform_4x160"]["expected_requests"] == 6
+    assert plan["uniform_4x160"]["config"]["repeats"] == 3
+    assert plan["capped"]["config"]["durations"] == ["short", "medium", "long"]
+
+
+def test_a_create_error_naming_an_uploaded_file_drops_it_from_the_cache(bench_paths,
+                                                                       tmp_path):
+    uploads = []
+
+    def counting_uploader(path: Path) -> tuple[str, str]:
+        uploads.append(path.stem)
+        return uploader(path)
+
+    class ExpiredFileClient:
+        def answer(self, request):
+            uris = [item.get("uri") for item in request["input"] if item.get("type") == "video"]
+            if uris == ["files/vidA"]:
+                raise RuntimeError("400 INVALID_ARGUMENT: File files/vidA is not found")
+            return FakeClient("B").answer(request)
+
+    config = load_config(write_config(tmp_path, arms=[ARMS[4]], name="expired"))
+    out_dir = tmp_path / "run"
+    run(config, make_questions(), out_dir, paths=bench_paths,
+        clients={"gemini": ExpiredFileClient()}, gemini_uploader=counting_uploader)
+    cache = json.loads((out_dir / "gemini_uploads.json").read_text(encoding="utf-8"))
+    assert set(cache) == {"vidB"}
+    assert [path.name for path in out_dir.iterdir() if path.name.endswith(".tmp")] == []
+    run(config, make_questions(), out_dir, paths=bench_paths,
+        clients={"gemini": FakeClient("B")}, gemini_uploader=counting_uploader)
+    assert sorted(uploads) == ["vidA", "vidA", "vidB"]

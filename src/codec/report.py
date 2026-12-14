@@ -62,6 +62,14 @@ def load_slice_size(results_dir: str | Path) -> int | None:
     return int(json.loads(path.read_text(encoding="utf-8"))["questions"])
 
 
+def load_plan(results_dir: str | Path) -> dict | None:
+    """plan.json written by bench run: {arm: {"expected_requests", "config"}}, or None."""
+    path = Path(results_dir) / "plan.json"
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def _repeat_of(custom_id: str) -> int:
     return int(custom_id.rsplit("-r", 1)[1])
 
@@ -88,14 +96,18 @@ def scored_rows(results: pd.DataFrame) -> pd.DataFrame:
 
 
 def arm_summary(
-    results: pd.DataFrame, errors: pd.DataFrame | None = None, slice_questions: int | None = None
+    results: pd.DataFrame,
+    errors: pd.DataFrame | None = None,
+    slice_questions: int | None = None,
+    plan: dict | None = None,
 ) -> pd.DataFrame:
     """One row per arm.
 
     unresolved_errors counts custom ids in errors.jsonl that have no row in results.jsonl.
-    expected_questions is slice_questions times the arm's repeats (highest repeat seen in its
-    results or errors, plus one), or None without slice_questions. Arms limited by durations
-    or max_questions legitimately expect fewer.
+    expected_questions is the arm's expected_requests from plan.json (which accounts for
+    durations, max_questions and repeats); for an arm missing from the plan it falls back to
+    slice_questions times the arm's repeats (highest repeat seen in its results or errors, plus
+    one), or None without slice_questions.
     """
     rows = []
     scored_all = scored_rows(results)
@@ -116,7 +128,7 @@ def arm_summary(
             "arm": arm, "family": first.family, "kind": first.kind, "rules": first.rules,
             "model": first.model, "budget_tokens": int(first.budget_tokens),
             "questions": int(group.question_id.nunique()), "requests": len(group),
-            "expected_questions": None if slice_questions is None else slice_questions * repeats,
+            "expected_questions": _expected_requests(arm, plan, slice_questions, repeats),
             "unresolved_errors": len(unresolved),
             "accuracy": point, "ci_low": low, "ci_high": high,
             "mean_input_tokens": float(group.input_tokens.mean()),
@@ -124,6 +136,13 @@ def arm_summary(
             "note": NOT_TRANSCRIPT_CONTROLLED if first.kind == "gemini_agentic" else "",
         })
     return pd.DataFrame(rows).sort_values(["family", "mean_input_tokens"]).reset_index(drop=True)
+
+
+def _expected_requests(arm: str, plan: dict | None, slice_questions: int | None,
+                       repeats: int) -> int | None:
+    if plan is not None and arm in plan:
+        return int(plan[arm]["expected_requests"])
+    return None if slice_questions is None else slice_questions * repeats
 
 
 def _paired_first_repeat(
@@ -311,7 +330,7 @@ def _coverage_warnings(results: pd.DataFrame, errors: pd.DataFrame,
         if scored != int(row.expected_questions):
             lines.append(
                 f"Warning: arm {row.arm} has {scored} scored requests but "
-                f"{int(row.expected_questions)} expected (slice questions x repeats); "
+                f"{int(row.expected_questions)} expected; "
                 f"{row.unresolved_errors} unresolved errors in errors.jsonl."
             )
     for arm in sorted(set(errors.arm) - set(summary.arm)):
@@ -329,7 +348,8 @@ def write_report(
     out_dir.mkdir(parents=True, exist_ok=True)
     results = load_results(results_dir)
     errors = load_errors(results_dir)
-    summary = arm_summary(results, errors, load_slice_size(results_dir))
+    summary = arm_summary(results, errors, load_slice_size(results_dir),
+                          load_plan(results_dir))
     paired = paired_comparisons(results, summary)
     blind_letter, blind_accuracy = blind_letter_accuracy(results)
     references = {f"blind letter {blind_letter}": blind_accuracy}

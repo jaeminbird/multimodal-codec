@@ -85,8 +85,13 @@ A request that fails while being built (a missing video, a failed Gemini upload)
 error row and the run continues with the other questions. A Gemini interaction that was
 accepted but did not complete (poll timeout, a status such as `incomplete` or
 `budget_exceeded`, or no billed usage) is never re-sent within the run: its error row
-holds the `interaction_id` and any reported usage, and that cost counts toward
-`max_usd`. Look up such an interaction before rerunning, since the rerun pays again.
+holds the `interaction_id` and the reported usage cost, or, when usage is unknown, the
+arm's estimated cost with `usd_estimated: true`; either counts toward `max_usd`. Look
+up such an interaction before rerunning, since the rerun pays again. A poll that passes
+30 minutes also asks Gemini to cancel the interaction. Every Gemini request is a
+background interaction and the SDK's own retries are off, so no request is silently
+re-sent. A request that fails because Gemini no longer has its uploaded file drops that
+file from `gemini_uploads.json`, so the next run uploads it again.
 
 Warning: never change an arm's parameters (kind, model, budget, frames, resolution,
 rules, repeats, and so on) after it has results in a run directory. Resume skips every
@@ -113,11 +118,13 @@ total including the headline videos.
     uv run codec report E:\codec-data\runs\scale_haiku
 
 `arm_summary.csv` and the arms table in `report.md` have `expected_questions` (the
-slice size from `slice.json` times the arm's repeats) and `unresolved_errors` (custom
+arm's `expected_requests` from `plan.json`, which every `bench run`, including
+`--dry-run`, writes in the run directory and which accounts for `durations`,
+`max_questions` and `repeats`; for an arm missing from the plan, the slice size from
+`slice.json` times its repeats) and `unresolved_errors` (custom
 ids in `errors.jsonl` with no result row). `report.md` prints a `Warning:` line for any
 arm whose scored requests differ from `expected_questions`; resume the run to retry
-those errors before using the numbers. Arms limited by `durations` or `max_questions`
-expect fewer by design, so their warning is expected.
+those errors before using the numbers.
 
 The encode time line (with `--encode-stats`) counts only the videos in that run, uses
 each video's last successful row in `encode_stats.jsonl`, and adds speech to analysis:

@@ -270,3 +270,21 @@ def test_load_results_skips_a_truncated_last_line(tmp_path):
     text = results_path.read_text(encoding="utf-8")
     results_path.write_text(text + '{"question_id": "009-', encoding="utf-8")
     assert len(load_results(results_dir)) == len(text.splitlines())
+
+
+def test_expected_questions_come_from_the_plan_when_there_is_one(tmp_path):
+    results_dir = write_synthetic_results(tmp_path / "run")
+    results_path = results_dir / "results.jsonl"
+    kept = [line for line in results_path.read_text(encoding="utf-8").splitlines()
+            if not ('"uniform_8x512"' in line and '"video_id": "009"' in line)]
+    results_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    write_slice_and_errors(results_dir, [])
+    (results_dir / "plan.json").write_text(json.dumps({
+        "uniform_8x512": {"expected_requests": 27, "config": {"max_questions": 27}},
+    }), encoding="utf-8")
+    write_report(results_dir)
+    summary = pd.read_csv(results_dir / "report" / "arm_summary.csv").set_index("arm")
+    assert summary.loc["uniform_8x512", "expected_questions"] == 27
+    assert summary.loc["codec_2k", "expected_questions"] == 30  # not in the plan: slice x repeats
+    report = (results_dir / "report" / "report.md").read_text(encoding="utf-8")
+    assert not [line for line in report.splitlines() if line.startswith("Warning:")]
